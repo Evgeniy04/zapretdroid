@@ -16,6 +16,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # The signing secrets live in this GitHub environment (the name is historical).
+    environment: ANDROID_KEY_ALIAS
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
