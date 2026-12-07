@@ -1,5 +1,6 @@
 package io.github.evgeniy04.zapretdroid.ui
 
+import io.github.evgeniy04.zapretdroid.safely
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
@@ -86,7 +87,7 @@ class AppsActivity : Activity() {
         })
 
         val main = Handler(Looper.getMainLooper())
-        Thread({
+        Thread({ safely("bg") {
             val pm = packageManager
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val items = pm.queryIntentActivities(intent, 0)
@@ -96,7 +97,7 @@ class AppsActivity : Activity() {
                 .map { AppItem(it.first, it.second) }
                 .sortedWith(compareByDescending<AppItem> { it.pkg in selected }.thenBy { it.label.lowercase() })
             main.post { all = items; filter(search.text.toString()) }
-        }, "apps-load").apply { isDaemon = true; start() }
+        } }, "apps-load").apply { isDaemon = true; start() }
     }
 
     private fun filter(q: String) {

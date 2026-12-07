@@ -59,8 +59,15 @@ class EngineFiles(private val ctx: Context) {
             return tested.ifEmpty { Strategies.defaultChain.mapNotNull { Strategies.byId(it) } }
         }
 
-        fun customArgs(prefs: Prefs): List<String>? =
-            if (prefs.strategyMode == "custom") ByedpiConfig.splitArgs(prefs.customArgs).takeIf { it.isNotEmpty() } else null
+        /** User-entered strategy, reduced to desync options (see [ByedpiConfig.sanitizeCustomArgs]). */
+        fun customArgs(prefs: Prefs): List<String>? {
+            if (prefs.strategyMode != "custom") return null
+            val s = ByedpiConfig.sanitizeCustomArgs(ByedpiConfig.splitArgs(prefs.customArgs))
+            if (s.rejected.isNotEmpty()) {
+                io.github.evgeniy04.zapretdroid.AppLog.w("engine", "свои аргументы: пропущены недопустимые параметры (${s.rejected.size})")
+            }
+            return s.kept.takeIf { it.isNotEmpty() }
+        }
 
         fun describe(prefs: Prefs): String = when (prefs.strategyMode) {
             "custom" -> "свои аргументы"

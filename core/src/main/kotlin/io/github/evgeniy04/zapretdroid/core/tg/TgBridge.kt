@@ -42,8 +42,13 @@ class TgBridge(@Volatile var config: TgConfig) {
 
     private fun bypassed(dc: Int) = (bypassUntil[dc] ?: 0L) > System.currentTimeMillis()
 
-    private fun sessionResult(dc: Int, gotData: Boolean) {
+    /**
+     * [dead] = the upstream side ended the session before the client did and never sent a byte.
+     * Sessions the client itself closed, or that carried data, do not count.
+     */
+    private fun sessionResult(dc: Int, gotData: Boolean, dead: Boolean) {
         if (gotData) { deadSessions.remove(dc); return }
+        if (!dead) return
         val n = (deadSessions[dc] ?: 0) + 1
         deadSessions[dc] = n
         if (n >= DEAD_LIMIT) {
@@ -65,28 +70,47 @@ class TgBridge(@Volatile var config: TgConfig) {
         val cin = client.getInputStream()
         val cout = client.getOutputStream()
         try {
-            client.soTimeout = 15_000
-            val first = ByteArray(1)
-            cin.readFully(first)
+            client.soTimeout = FIRST_BYTES_TIMEOUT_MS
+            val init = ByteArray(Obfs.HANDSHAKE_LEN)
+            var got = 0
+            // Read the first flight step by step: anything that is clearly not an obfuscated
+            // MTProto init (or stalls before 64 bytes) is relayed untouched right away.
+            var eof = false
+            fun readUpTo(target: Int): Boolean {
+                while (got < target) {
+                    val n = try { cin.read(init, got, target - got) } catch (e: java.net.SocketTimeoutException) { 0 }
+                    if (n < 0) eof = true
+                    if (n <= 0) return false
+                    got += n
+                }
+                return true
+            }
+            fun raw() = init.copyOf(got)
+
+            if (!readUpTo(1)) {
+                // Silent client: not MTProto (there the client always speaks first). Relay as is.
+                return if (eof) Unit else passthrough(client, cin, cout, dstIp, dstPort, raw())
+            }
 
             // Plain abridged transport (0xEF), no obfuscation.
-            if ((first[0].toInt() and 0xFF) == 0xEF) {
+            if ((init[0].toInt() and 0xFF) == 0xEF) {
                 val dc = TelegramNet.dcForAddress(dstIp)
-                    ?: return passthrough(client, cin, cout, dstIp, dstPort, first)
+                    ?: return passthrough(client, cin, cout, dstIp, dstPort, raw())
                 val hs = Obfs.plainHandshake(Obfs.PROTO_ABRIDGED)
-                return bridge(client, cin, cout, hs, dc, false, false, dstIp, dstPort, ByteArray(0), first)
+                return bridge(client, cin, cout, hs, dc, false, false, dstIp, dstPort, ByteArray(0), raw())
             }
-            val init = ByteArray(Obfs.HANDSHAKE_LEN)
-            init[0] = first[0]
-            cin.readFully(init, 1, init.size - 1)
+            if (!readUpTo(4)) return passthrough(client, cin, cout, dstIp, dstPort, raw())
 
             val tag0 = Obfs.tagToInt(init, 0)
             if (tag0 == Obfs.PROTO_INTERMEDIATE || tag0 == Obfs.PROTO_PADDED_INTERMEDIATE) {
                 val dc = TelegramNet.dcForAddress(dstIp)
-                    ?: return passthrough(client, cin, cout, dstIp, dstPort, init)
+                    ?: return passthrough(client, cin, cout, dstIp, dstPort, raw())
                 val hs = Obfs.plainHandshake(tag0)
-                return bridge(client, cin, cout, hs, dc, false, false, dstIp, dstPort, init.copyOfRange(4, 64), init)
+                return bridge(client, cin, cout, hs, dc, false, false, dstIp, dstPort, ByteArray(0), raw())
             }
+            // TLS and HTTP never start an obfuscated init (the protocol reserves these prefixes).
+            if (looksLikeTlsOrHttp(init)) return passthrough(client, cin, cout, dstIp, dstPort, raw())
+            if (!readUpTo(init.size)) return passthrough(client, cin, cout, dstIp, dstPort, raw())
 
             val hs = Obfs.parseClientInit(init, null)
                 ?: return passthrough(client, cin, cout, dstIp, dstPort, init)
@@ -173,6 +197,8 @@ class TgBridge(@Volatile var config: TgConfig) {
         val splitter = MsgSplitter(hs.protoTag)
         val wsConn = ws
         val gotData = java.util.concurrent.atomic.AtomicBoolean(false)
+        val clientDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val upstreamEndedFirst = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
             wsConn.send(relay.init)
             if (plainPending.isNotEmpty()) {
@@ -190,8 +216,9 @@ class TgBridge(@Volatile var config: TgConfig) {
                         hs.clientEnc.apply(data)
                         cout.write(data); cout.flush()
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 } finally {
+                    if (!clientDone.get()) upstreamEndedFirst.set(true)
                     closeQuietly(client)
                     wsConn.close()
                 }
@@ -210,6 +237,7 @@ class TgBridge(@Volatile var config: TgConfig) {
                     val parts = splitter.split(enc, plain)
                     if (parts.size == 1) wsConn.send(parts[0]) else if (parts.isNotEmpty()) wsConn.sendBatch(parts)
                 }
+                clientDone.set(true)
                 val tail = splitter.flush()
                 if (tail.isNotEmpty()) wsConn.sendBatch(tail)
             } catch (_: Exception) {
@@ -220,7 +248,7 @@ class TgBridge(@Volatile var config: TgConfig) {
             }
         } finally {
             wsConn.close()
-            sessionResult(dc, gotData.get())
+            sessionResult(dc, gotData.get(), upstreamEndedFirst.get())
         }
     }
 
@@ -244,7 +272,7 @@ class TgBridge(@Volatile var config: TgConfig) {
                         cout.write(buf, 0, n); cout.flush()
                         bytesDown.addAndGet(n.toLong())
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 } finally { closeQuietly(client, remote) }
             }, "tg-tcp-down").apply { isDaemon = true; start() }
             val buf = ByteArray(64 * 1024)
@@ -275,8 +303,10 @@ class TgBridge(@Volatile var config: TgConfig) {
             val rout = remote.getOutputStream()
             if (already.isNotEmpty()) { rout.write(already); rout.flush() }
             val down = Thread({
-                pump(remote.getInputStream(), cout) { bytesDown.addAndGet(it.toLong()) }
-                closeQuietly(client, remote)
+                try {
+                    pump(remote.getInputStream(), cout) { bytesDown.addAndGet(it.toLong()) }
+                } catch (_: Throwable) {
+                } finally { closeQuietly(client, remote) }
             }, "tg-pass-down").apply { isDaemon = true; start() }
             pump(cin, rout) { bytesUp.addAndGet(it.toLong()) }
             closeQuietly(client, remote)
@@ -290,6 +320,17 @@ class TgBridge(@Volatile var config: TgConfig) {
 
     companion object {
         private const val TAG = "TgBridge"
+        private const val FIRST_BYTES_TIMEOUT_MS = 5_000
+
+        private val RESERVED_STARTS = listOf("GET ", "POST", "HEAD", "PUT ", "OPTI", "DELE", "PATC", "CONN", "TRAC", "PRI ")
+            .map { it.toByteArray(Charsets.US_ASCII) }
+
+        /** First 4 bytes of a TLS record (handshake) or of an HTTP request line. */
+        internal fun looksLikeTlsOrHttp(b: ByteArray): Boolean {
+            if (b.size < 4) return false
+            if (b[0].toInt() == 0x16 && b[1].toInt() == 0x03 && (b[2].toInt() and 0xFF) <= 0x04) return true
+            return RESERVED_STARTS.any { r -> r[0] == b[0] && r[1] == b[1] && r[2] == b[2] && r[3] == b[3] }
+        }
         private const val DEAD_LIMIT = 4
         private const val BYPASS_MS = 10 * 60_000L
     }

@@ -20,6 +20,7 @@ import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Controller.State
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.R
+import io.github.evgeniy04.zapretdroid.safely
 import io.github.evgeniy04.zapretdroid.engine.EngineFiles
 import io.github.evgeniy04.zapretdroid.engine.ListUpdater
 import io.github.evgeniy04.zapretdroid.engine.StrategyTester
@@ -52,6 +53,23 @@ class GuardService : Service() {
         registerCallbacks()
         handler.postDelayed(healthTick, HEALTH_INTERVAL)
         handler.postDelayed(listsTick, 60_000)
+        handler.postDelayed(watchdogTick, WATCHDOG_INTERVAL)
+    }
+
+    /** Catches a tunnel that died without telling anybody (native thread exit, lost service). */
+    private val watchdogTick: Runnable = object : Runnable {
+        private var bad = 0
+        override fun run() {
+            handler.removeCallbacks(this)
+            handler.postDelayed(this, WATCHDOG_INTERVAL)
+            if (!Controller.vpnUp) { bad = 0; return }
+            val serviceUp = ZapretVpnService.tunnelUp
+            if (serviceUp && ZapretVpnService.tunnelHealthy()) { bad = 0; return }
+            // Two bad looks in a row, so a restart that is in progress is not mistaken for a failure.
+            if (++bad < 2) return
+            bad = 0
+            if (serviceUp) Controller.onTunnelDied() else Controller.onServiceLost()
+        }
     }
 
     private fun goForeground() {
@@ -73,12 +91,16 @@ class GuardService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_RESUME) {
+            if (prefs.enabled) Controller.enable()
+            updateNotification()
+            return START_STICKY
+        }
         if (!prefs.enabled) {
             stopSelf()
             return START_NOT_STICKY
         }
-        // initial foreign VPN snapshot
-        Controller.onForeignVpnChanged(NetUtil.foreignVpnActive(this, Controller.vpnUp || Controller.state == State.STARTING))
+        // evaluate() takes its own fresh look at other VPNs.
         Controller.evaluate()
         updateNotification()
         return START_STICKY
@@ -124,6 +146,8 @@ class GuardService : Service() {
     }
 
     private fun registerCallbacks() {
+        // Start from a clean slate: the callbacks below report every existing VPN network anew.
+        Controller.onForeignVpnChanged(false)
         try {
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -144,8 +168,12 @@ class GuardService : Service() {
             if (!prefs.healthChecks) return
             val e = Controller.engine ?: return
             if (!Controller.vpnUp || StrategyTester.isRunning) return
-            bg.execute { healthCheck(e.socksPort) }
+            submitBg { healthCheck(e.socksPort) }
         }
+    }
+
+    private fun submitBg(task: () -> Unit) {
+        try { bg.execute { safely("guard") { task() } } } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
     private fun healthCheck(port: Int) {
@@ -170,7 +198,7 @@ class GuardService : Service() {
             handler.removeCallbacks(this)
             handler.postDelayed(this, 6 * 3600_000L)
             if (!ListUpdater.isDue(prefs) || !NetUtil.hasInternet(this@GuardService)) return
-            bg.execute {
+            submitBg {
                 if (ListUpdater.update(this@GuardService)) Controller.engine?.reloadDesync()
             }
         }
@@ -182,6 +210,7 @@ class GuardService : Service() {
             State.RUNNING -> "Обход работает" to EngineFiles.describe(prefs)
             State.STARTING -> "Запуск…" to ""
             State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to "Включится сам, когда другой VPN отключится"
+            State.REVOKED -> "Отключено системой" to "Нажмите «Возобновить», чтобы включить обход снова"
             State.NEED_CONSENT -> "Нужно подтверждение" to "Нажмите, чтобы разрешить VPN-подключение"
             State.ERROR -> "Ошибка" to Controller.detail
             State.OFF -> "Ожидание" to Controller.detail
@@ -198,7 +227,7 @@ class GuardService : Service() {
             this, 2, Intent(this, GuardService::class.java).setAction(ACTION_DISABLE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return Notification.Builder(this, if (st == State.NEED_CONSENT) App.CH_ALERT else App.CH_STATUS)
+        val nb = Notification.Builder(this, if (st == State.NEED_CONSENT || st == State.REVOKED) App.CH_ALERT else App.CH_STATUS)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title)
             .setContentText(text)
@@ -206,8 +235,15 @@ class GuardService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .addAction(Notification.Action.Builder(null, "Выключить", off).build())
-            .build()
+        if (st == State.REVOKED) {
+            // Goes to this (non-exported) service, so other apps cannot trigger it.
+            val resume = PendingIntent.getService(
+                this, 4, Intent(this, GuardService::class.java).setAction(ACTION_RESUME),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            nb.addAction(Notification.Action.Builder(null, "Возобновить", resume).build())
+        }
+        return nb.addAction(Notification.Action.Builder(null, "Выключить", off).build()).build()
     }
 
     private fun updateNotification() {
@@ -229,6 +265,8 @@ class GuardService : Service() {
     companion object {
         const val NOTIF_ID = 1
         const val ACTION_DISABLE = "io.github.evgeniy04.zapretdroid.DISABLE"
+        const val ACTION_RESUME = "io.github.evgeniy04.zapretdroid.RESUME"
+        const val WATCHDOG_INTERVAL = 30_000L
         const val HEALTH_INTERVAL = 30 * 60_000L
     }
 }

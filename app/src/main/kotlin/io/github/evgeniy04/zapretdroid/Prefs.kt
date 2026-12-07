@@ -13,6 +13,8 @@ class Prefs(ctx: Context) {
     private fun put(f: SharedPreferences.Editor.() -> Unit) = p.edit().apply(f).apply()
 
     var enabled: Boolean get() = b("enabled", false); set(v) = put { putBoolean("enabled", v) }
+    /** The system disconnected our VPN and no other VPN took over: wait for the user to resume. */
+    var revokedHold: Boolean get() = b("revokedHold", false); set(v) = put { putBoolean("revokedHold", v) }
     var firstRunDone: Boolean get() = b("firstRunDone", false); set(v) = put { putBoolean("firstRunDone", v) }
 
     /** "auto", a strategy id, or "custom". */
@@ -32,6 +34,8 @@ class Prefs(ctx: Context) {
 
     var dnsServers: String get() = s("dns", "8.8.8.8, 8.8.4.4"); set(v) = put { putString("dns", v) }
     var dohEnabled: Boolean get() = b("doh", true); set(v) = put { putBoolean("doh", v) }
+    /** When every DoH endpoint is unreachable, fall back to plain DNS instead of failing. */
+    var dnsPlainFallback: Boolean get() = b("dnsPlainFallback", true); set(v) = put { putBoolean("dnsPlainFallback", v) }
     var dohEndpoints: String
         get() = s("dohUrls", io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS.joinToString(", "))
         set(v) = put { putString("dohUrls", v) }

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.content.ComponentName
 import io.github.evgeniy04.zapretdroid.engine.Engine
@@ -17,9 +18,16 @@ import java.util.concurrent.CopyOnWriteArraySet
 /**
  * Central state machine (main thread). Decides when the tunnel should run:
  * enabled by the user AND no foreign VPN active AND VPN consent present.
+ * Another app's VPN is never disconnected unless the user explicitly chose that.
  */
 object Controller {
-    enum class State { OFF, STARTING, RUNNING, PAUSED_OTHER_VPN, NEED_CONSENT, ERROR }
+    enum class State { OFF, STARTING, RUNNING, PAUSED_OTHER_VPN, REVOKED, NEED_CONSENT, ERROR }
+
+    private const val MSG_PAUSED = "Обход продолжит работу, когда другой VPN отключится"
+    private const val MSG_REVOKED = "VPN был отключён системой. Нажмите «Возобновить», чтобы включить обход снова"
+    private const val POLL_MS = 5_000L
+    private const val REVOKE_GRACE_MS = 20_000L
+    private const val RESUME_DEBOUNCE_MS = 2_000L
 
     lateinit var app: Context
         private set
@@ -31,11 +39,14 @@ object Controller {
     @Volatile var detail = ""; private set
     @Volatile var vpnUp = false; private set
     @Volatile var engine: Engine? = null; private set
+    /** Last value reported by the network callbacks. Only a trigger: decisions use [foreignVpnNow]. */
     @Volatile var foreignVpn = false; private set
     @Volatile var warning = ""
 
+    /** elapsedRealtime of the last revoke that is not yet explained by a foreign VPN, or 0. */
     private var revokedAt = 0L
-    private var foreignSeenSinceRevoke = false
+    /** elapsedRealtime of the first look that found no other VPN while paused; 0 = none yet, 1 = skip the debounce. */
+    private var clearSince = 0L
     private var takeOverOnce = false
     private var errorRetries = 0
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -60,23 +71,41 @@ object Controller {
 
     private fun ui(f: () -> Unit) { if (Looper.myLooper() == Looper.getMainLooper()) f() else main.post(f) }
 
+    /**
+     * Fresh look at the system: is another app's VPN up right now? Meaningful only while our own
+     * tunnel is down. Covers VPNs that exclude this app (invisible to ConnectivityManager) by
+     * looking for a tun interface.
+     *
+     * Must be consulted before every VpnService.prepare(): for an app that already has the user's
+     * consent, prepare() silently disconnects whatever VPN is currently active.
+     */
+    fun foreignVpnNow(): Boolean =
+        NetUtil.foreignVpnActive(app, false) || NetUtil.vpnInterfacePresent()
+
     // ---- user actions ----
 
     /** [takeOver]: start even if another VPN is active (user explicitly asked). */
     fun enable(takeOver: Boolean = false) = ui {
         prefs.enabled = true
+        prefs.revokedHold = false
+        revokedAt = 0
+        clearSince = 1 // an explicit user action needs no debounce
         takeOverOnce = takeOver
         errorRetries = 0
+        if (state == State.REVOKED || state == State.ERROR) setState(State.OFF)
         startGuard()
         evaluate()
     }
 
     fun disable(reason: String = "") = ui {
         prefs.enabled = false
+        prefs.revokedHold = false
+        revokedAt = 0
         takeOverOnce = false
         main.removeCallbacks(resumeRunnable)
         main.removeCallbacks(retryRunnable)
-        main.removeCallbacks(hiddenPoll)
+        main.removeCallbacks(pollRunnable)
+        main.removeCallbacks(startTimeout)
         stopVpn()
         setState(State.OFF, reason)
         runCatching { app.stopService(Intent(app, GuardService::class.java)) }
@@ -91,23 +120,66 @@ object Controller {
         }
     }
 
+    private fun poll(ms: Long) {
+        main.removeCallbacks(pollRunnable)
+        main.postDelayed(pollRunnable, ms)
+    }
+
+    private val pollRunnable: Runnable = Runnable {
+        if (prefs.enabled && !vpnUp && (state == State.PAUSED_OTHER_VPN || state == State.REVOKED)) evaluate()
+    }
+
     /** Decides what to do now. */
     fun evaluate() = ui {
+        main.removeCallbacks(pollRunnable)
         if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
         if (vpnUp) { if (state != State.RUNNING) setState(State.RUNNING); return@ui }
         if (state == State.STARTING) return@ui
-        // A VPN that excludes this app from its tunnel is invisible to ConnectivityManager,
-        // but its tun interface is still listed.
-        val hidden = !foreignVpn && NetUtil.vpnInterfacePresent()
-        if ((foreignVpn || hidden) && !takeOverOnce) {
-            setState(State.PAUSED_OTHER_VPN, "Обход продолжит работу, когда другой VPN отключится")
-            if (hidden) {
-                main.removeCallbacks(hiddenPoll)
-                main.postDelayed(hiddenPoll, 5000)
+        if (!takeOverOnce) {
+            if (foreignVpnNow()) {
+                // Another VPN is up: this also explains a preceding revoke.
+                clearSince = 0
+                revokedAt = 0
+                if (prefs.revokedHold) prefs.revokedHold = false
+                setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
+                poll(POLL_MS)
+                return@ui
             }
-            return@ui
+            if (revokedAt != 0L) {
+                // Just revoked and no other VPN visible yet: its handover may still be in progress.
+                if (SystemClock.elapsedRealtime() - revokedAt < REVOKE_GRACE_MS) {
+                    setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
+                    poll(2_000)
+                    return@ui
+                }
+                // Nobody took over: the user disconnected us in the system settings. Respect that,
+                // but keep watching - if a VPN shows up later, we go back to automatic pause/resume.
+                revokedAt = 0
+                prefs.revokedHold = true
+                AppLog.i("ctl", "VPN отключён в системных настройках — жду команды пользователя")
+            }
+            if (prefs.revokedHold) {
+                setState(State.REVOKED, MSG_REVOKED)
+                poll(POLL_MS * 2)
+                return@ui
+            }
+            if (state == State.PAUSED_OTHER_VPN) {
+                // Resume only when no other VPN has been seen for a couple of seconds: VPN apps
+                // drop their tun for a moment while reconnecting.
+                val now = SystemClock.elapsedRealtime()
+                if (clearSince == 0L) clearSince = now
+                val waited = now - clearSince
+                if (waited < RESUME_DEBOUNCE_MS) {
+                    poll(RESUME_DEBOUNCE_MS - waited)
+                    return@ui
+                }
+                AppLog.i("ctl", "другой VPN отключён — возобновление")
+            }
         }
+        clearSince = 0
+        // Safe: either no other VPN is up, or the user explicitly asked to replace it.
         if (VpnService.prepare(app) != null) {
+            takeOverOnce = false
             setState(State.NEED_CONSENT, "Нажмите, чтобы разрешить VPN-подключение")
             return@ui
         }
@@ -122,12 +194,8 @@ object Controller {
         }
     }
 
-    private val hiddenPoll: Runnable = Runnable {
-        if (prefs.enabled && !vpnUp && state == State.PAUSED_OTHER_VPN) evaluate()
-    }
-
     private fun stopVpn() {
-        if (vpnUp || engine != null || state == State.STARTING) {
+        if (vpnUp || engine != null || state == State.STARTING || ZapretVpnService.tunnelUp) {
             runCatching { app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_STOP)) }
         }
     }
@@ -142,15 +210,19 @@ object Controller {
     /** Re-applies strategy / host lists without dropping the tunnel. */
     fun reloadDesync() {
         val e = engine ?: return
-        Thread({ e.reloadDesync() }, "reload-desync").apply { isDaemon = true; start() }
+        Thread({ safely("bg") { e.reloadDesync() } }, "reload-desync").apply { isDaemon = true; start() }
     }
 
     // ---- events from services ----
 
     fun onVpnStarted(e: Engine) = ui {
+        main.removeCallbacks(startTimeout)
+        main.removeCallbacks(retryRunnable)
         engine = e
         vpnUp = true
         errorRetries = 0
+        clearSince = 0
+        if (!prefs.enabled) { stopVpn(); return@ui } // switched off while starting
         setState(State.RUNNING)
     }
 
@@ -158,12 +230,13 @@ object Controller {
         vpnUp = false
         engine = null
         AppLog.e("ctl", msg)
+        main.removeCallbacks(startTimeout)
+        if (!prefs.enabled) { setState(State.OFF); return@ui }
         setState(State.ERROR, msg)
-        if (prefs.enabled && errorRetries < 5) {
-            errorRetries++
-            main.removeCallbacks(retryRunnable)
-            main.postDelayed(retryRunnable, 15_000L * errorRetries)
-        }
+        // Keep trying on our own: quickly at first, then every five minutes.
+        if (errorRetries < 20) errorRetries++
+        main.removeCallbacks(retryRunnable)
+        main.postDelayed(retryRunnable, minOf(15_000L * errorRetries, 300_000L))
     }
 
     private val startTimeout: Runnable = Runnable {
@@ -175,6 +248,7 @@ object Controller {
     fun onVpnStopped() = ui {
         vpnUp = false
         engine = null
+        main.removeCallbacks(startTimeout)
         if (state == State.RUNNING || state == State.STARTING) setState(State.OFF)
         if (prefs.enabled) evaluate()
     }
@@ -183,40 +257,47 @@ object Controller {
     fun onRevoked() = ui {
         vpnUp = false
         engine = null
-        if (!prefs.enabled) return@ui
-        val at = System.currentTimeMillis()
-        revokedAt = at
-        foreignSeenSinceRevoke = foreignVpn
+        main.removeCallbacks(startTimeout)
+        if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
+        revokedAt = SystemClock.elapsedRealtime()
+        clearSince = 0
         AppLog.i("ctl", "VPN отозван системой (вероятно, включён другой VPN)")
-        setState(State.PAUSED_OTHER_VPN, "Обход продолжит работу, когда другой VPN отключится")
-        main.postDelayed({
-            if (revokedAt == at && prefs.enabled && !vpnUp && !foreignVpn && !foreignSeenSinceRevoke) {
-                if (NetUtil.vpnInterfacePresent()) evaluate() // hidden foreign VPN: wait for it to go away
-                else disable("VPN отключён в системных настройках")
-            }
-        }, 15_000)
+        setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
+        poll(2_000)
+    }
+
+    /** The native tunnel died without anybody asking (watchdog). */
+    fun onTunnelDied() = ui {
+        if (!vpnUp || !prefs.enabled) return@ui
+        AppLog.w("ctl", "туннель остановился сам — перезапуск")
+        runCatching {
+            app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_RESTART))
+        }
+    }
+
+    /** The service that was running the tunnel is gone, but nobody told us (watchdog). */
+    fun onServiceLost() = ui {
+        if (!vpnUp) return@ui
+        AppLog.w("ctl", "сервис VPN пропал — перезапуск")
+        onVpnStopped()
     }
 
     fun onForeignVpnChanged(present: Boolean) = ui {
         if (present == foreignVpn) return@ui
         foreignVpn = present
+        main.removeCallbacks(resumeRunnable)
         if (present) {
-            foreignSeenSinceRevoke = true
-            main.removeCallbacks(resumeRunnable)
-            if (prefs.enabled && !vpnUp) setState(State.PAUSED_OTHER_VPN, "Обход продолжит работу, когда другой VPN отключится")
-            AppLog.i("ctl", "обнаружен другой VPN — пауза")
+            if (prefs.enabled && !vpnUp && state != State.STARTING) {
+                AppLog.i("ctl", "обнаружен другой VPN — пауза")
+                evaluate()
+            }
         } else {
-            main.removeCallbacks(resumeRunnable)
-            main.postDelayed(resumeRunnable, 3000)
+            main.postDelayed(resumeRunnable, 1000)
         }
     }
 
     private val resumeRunnable: Runnable = Runnable {
-        if (!foreignVpn && prefs.enabled && !vpnUp) {
-            AppLog.i("ctl", "другой VPN отключён — возобновление")
-            if (state == State.PAUSED_OTHER_VPN) setState(State.OFF)
-            evaluate()
-        }
+        if (prefs.enabled && !vpnUp && state == State.PAUSED_OTHER_VPN) evaluate()
     }
 
     fun onNetworkChanged() {

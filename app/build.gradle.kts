@@ -21,6 +21,24 @@ val byedpiApi = 26
 val byedpiSrcDir = rootProject.file("third_party/byedpi")
 val byedpiPatchedProxy = file("src/main/byedpi/proxy.c")
 val byedpiOutDir = layout.buildDirectory.dir("generated/byedpi/jniLibs")
+val byedpiPatchDir = layout.buildDirectory.dir("generated/byedpi/src")
+
+// Small source edits applied to the submodule at build time (see UPDATING.md). Each "from"
+// string must occur exactly once, otherwise the build fails instead of silently skipping a fix.
+val byedpiEdits: Map<String, List<Pair<String, String>>> = mapOf(
+    // --connect-to makes byedpi wait for the client's first bytes on *every* connection before
+    // dialing out, which hangs protocols where the server speaks first (SMTP, IMAP, POP3, FTP).
+    // Our only --connect-to group is selected by address, so the delay is not needed.
+    "main.c" to listOf(
+        "params.delay_conn = 1;" to "/* zapretdroid: no delayed connect */",
+    ),
+    // --pf compares ports in network byte order, so a range matches unrelated ports on
+    // little-endian CPUs (i.e. every Android device).
+    "extend.c" to listOf(
+        "(dst->in.sin_port < dp->pf[0] || dst->in.sin_port > dp->pf[1])" to
+            "(ntohs(dst->in.sin_port) < ntohs(dp->pf[0]) || ntohs(dst->in.sin_port) > ntohs(dp->pf[1]))",
+    ),
+)
 
 android {
     namespace = "io.github.evgeniy04.zapretdroid"
@@ -145,6 +163,19 @@ val buildByedpi by tasks.registering {
         val clang = File(bin, if (hostTag.startsWith("windows")) "clang.exe" else "clang")
         check(clang.exists()) { "NDK clang not found at $clang" }
         val outRoot = byedpiOutDir.get().asFile
+        val patchDir = byedpiPatchDir.get().asFile.apply { mkdirs() }
+        val patched = HashMap<String, File>()
+        for ((name, edits) in byedpiEdits) {
+            var text = File(byedpiSrcDir, name).readText()
+            for ((from, to) in edits) {
+                if (text.split(from).size != 2) {
+                    throw GradleException("byedpi $name: expected exactly one occurrence of \"$from\". " +
+                        "Upstream changed - re-check the patch (UPDATING.md).")
+                }
+                text = text.replace(from, to)
+            }
+            patched[name] = File(patchDir, name).apply { writeText(text) }
+        }
         for ((abi, triple) in byedpiAbis) {
             val outDir = File(outRoot, abi).apply { mkdirs() }
             val out = File(outDir, "libbyedpi.so")
@@ -158,8 +189,15 @@ val buildByedpi by tasks.registering {
                 "-s",
                 "-o", out.absolutePath,
             )
-            // proxy.c is our patched copy (DNS redirect to the in-app DoH resolver).
-            cmd += sources.map { if (it == "proxy.c") byedpiPatchedProxy.absolutePath else File(byedpiSrcDir, it).absolutePath }
+            // proxy.c is our patched copy (DNS redirect to the in-app DoH resolver);
+            // main.c and extend.c get the small edits above.
+            cmd += sources.map {
+                when {
+                    it == "proxy.c" -> byedpiPatchedProxy.absolutePath
+                    patched.containsKey(it) -> patched.getValue(it).absolutePath
+                    else -> File(byedpiSrcDir, it).absolutePath
+                }
+            }
             val log = ByteArrayOutputStream()
             val result = project.exec {
                 commandLine(cmd)

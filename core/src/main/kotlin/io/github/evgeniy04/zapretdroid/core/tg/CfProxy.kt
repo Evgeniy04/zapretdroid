@@ -68,20 +68,20 @@ object CfProxy {
         return if (cur != null) listOf(cur) + rest else rest
     }
 
-    /** Tries a few CF domains; returns a connected WebSocket or null. */
+    /**
+     * Tries a few CF domains; returns a connected WebSocket or null. TLS is used unless the
+     * user explicitly chose the port-80 variant ([noTls]); there is no automatic downgrade.
+     */
     fun connect(dc: Int, noTls: Boolean): RawWebSocket? {
         val candidates = domainsForDc(dc).take(4)
         for (base in candidates) {
             val host = "kws$dc.$base"
-            val modes = if (noTls) listOf(false) else listOf(true, false)
-            for (secure in modes) {
-                try {
-                    val ws = RawWebSocket.connect(host, host, secure = secure, timeoutMs = 5_000)
-                    dcToDomain[dc] = base
-                    return ws
-                } catch (e: Exception) {
-                    Log.d(TAG, "cf connect failed (${e.javaClass.simpleName})")
-                }
+            try {
+                val ws = RawWebSocket.connect(host, host, secure = !noTls, timeoutMs = 5_000)
+                dcToDomain[dc] = base
+                return ws
+            } catch (e: Exception) {
+                Log.d(TAG, "cf connect failed (${e.javaClass.simpleName})")
             }
         }
         return null

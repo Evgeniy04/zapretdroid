@@ -5,9 +5,11 @@ import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
 import io.github.evgeniy04.zapretdroid.core.net.Cidr
+import io.github.evgeniy04.zapretdroid.core.net.DohServer
 import io.github.evgeniy04.zapretdroid.core.tg.AesCtr
 import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
 import io.github.evgeniy04.zapretdroid.core.tg.MsgSplitter
+import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.core.tg.Obfs
 import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
 import java.security.MessageDigest
@@ -111,5 +113,90 @@ class CoreTest {
         )
         assertTrue(args.containsAll(listOf("--connect-to", "socks5://127.0.0.1:1443")))
         assertEquals(listOf("a", "b c", "d"), ByedpiConfig.splitArgs("a 'b c'  d"))
+    }
+
+    @Test fun byedpiArgsLayout() {
+        val args = ByedpiConfig.build(
+            ByedpiOptions(
+                1080, "/h.txt", "/x.txt", Strategies.defaultChain.map { Strategies.byId(it)!! }, 1443, "/tg.txt",
+                ipv4Only = true, virtualDns = "198.18.0.53",
+            )
+        )
+        // global IPv6 switch, not the per-group --conn-ip
+        assertTrue("--no-ipv6" in args && "--conn-ip" !in args)
+        // the timeout is lifted once the server answered
+        assertEquals("5:1", args[args.indexOf("--tcp-timeout") + 1])
+        // first group refuses TCP to the virtual DNS address, before any --auto
+        val firstAuto = args.indexOf("--auto")
+        val rst = args.indexOf("--rst")
+        assertTrue(rst in 0 until firstAuto)
+        assertEquals(":198.18.0.53", args[args.indexOf("--ipset") + 1])
+        // one cache TTL per TCP strategy group
+        assertEquals(Strategies.defaultChain.size, args.count { it == "--cache-ttl" })
+        assertTrue(args.indexOf("--cache-ttl") > firstAuto)
+        // without DoH there is no rst group
+        assertTrue("--rst" !in ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, emptyList())))
+    }
+
+    @Test fun customArgsSanitizer() {
+        fun san(s: String) = ByedpiConfig.sanitizeCustomArgs(ByedpiConfig.splitArgs(s))
+        val ok = san("--disorder 1 --tlsrec=1+s -o2 -S --fake-data ':abc' -f -1 --ttl 8")
+        assertTrue(ok.rejected.isEmpty())
+        assertEquals(
+            listOf("--disorder", "1", "--tlsrec", "1+s", "--oob", "2", "--md5sig", "--fake-data", ":abc", "--fake", "-1", "--ttl", "8"),
+            ok.kept,
+        )
+        val bad = san("--ip 0.0.0.0 -p 1080 --connect-to socks5://1.2.3.4:1 --cache-file /x -y/x --fake-data /etc/hosts " +
+            "--hosts /h -E -i0.0.0.0 --connect socks5://1.2.3.4:1 stray --split 1")
+        assertEquals(listOf("--split", "1"), bad.kept)
+        assertTrue(bad.rejected.containsAll(listOf("--ip", "-p", "--connect-to", "--cache-file", "-y", "--fake-data", "--hosts", "-E", "-i", "--connect")))
+        // a value is never mistaken for an option
+        assertEquals(listOf("--split", "--ip"), san("--split --ip").kept)
+    }
+
+    @Test fun mtprotoSecretParsing() {
+        val plain = "dd" + "0123456789abcdef0123456789abcd"  // 32 hex digits that start with "dd"
+        assertEquals(32, plain.length)
+        val a = MtProtoProxyServer.parseSecret(plain)
+        assertNotNull(a)
+        assertEquals(0xdd.toByte(), a[0])
+        val b = MtProtoProxyServer.parseSecret("dd$plain")
+        assertContentEquals(a, b)
+        assertNull(MtProtoProxyServer.parseSecret("dd1234"))
+        assertNull(MtProtoProxyServer.parseSecret("zz" + plain.substring(2)))
+    }
+
+    @Test fun dnsCodec() {
+        val q = DohServer.buildQuery("kws2.example.co.uk")
+        assertNotNull(q)
+        assertEquals(12 + 1 + 4 + 1 + 7 + 1 + 2 + 1 + 2 + 1 + 4, q.size)
+        assertNull(DohServer.buildQuery("bad host"))
+        assertNull(DohServer.buildQuery("a..b"))
+        // response: header, question copied, one CNAME, two A records (names compressed)
+        val out = java.io.ByteArrayOutputStream()
+        out.write(q, 0, 2); out.write(byteArrayOf(0x81.toByte(), 0x80.toByte(), 0, 1, 0, 3, 0, 0, 0, 0))
+        out.write(q, 12, q.size - 12)
+        fun rr(type: Int, data: ByteArray) {
+            out.write(byteArrayOf(0xC0.toByte(), 12, 0, type.toByte(), 0, 1, 0, 0, 0, 60, 0, data.size.toByte()))
+            out.write(data)
+        }
+        rr(5, byteArrayOf(1, 'x'.code.toByte(), 0xC0.toByte(), 12))
+        rr(1, byteArrayOf(104, 16, 1, 2))
+        rr(1, byteArrayOf(104, 16, 3, 4))
+        val addrs = DohServer.parseA(out.toByteArray())
+        assertEquals(listOf("104.16.1.2", "104.16.3.4"), addrs.map { it.hostAddress })
+        // garbage and truncated input never throw
+        assertTrue(DohServer.parseA(ByteArray(5)).isEmpty())
+        assertEquals(1, DohServer.parseA(out.toByteArray().copyOf(out.size() - 3)).size)
+        val nx = out.toByteArray().also { it[3] = 0x83.toByte() }
+        assertTrue(DohServer.parseA(nx).isEmpty())
+    }
+
+    @Test fun splitterRefusesHugeDeclaredLength() {
+        val sp = MsgSplitter(Obfs.PROTO_INTERMEDIATE)
+        val hdr = byteArrayOf(0, 0, 0, 0x7F) // ~2 GB declared
+        val parts = sp.split(hdr, hdr)
+        assertEquals(1, parts.size) // passed through, nothing buffered
+        assertEquals(1, sp.split(ByteArray(10), ByteArray(10)).size)
     }
 }

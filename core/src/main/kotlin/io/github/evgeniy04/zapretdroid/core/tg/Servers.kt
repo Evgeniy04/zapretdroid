@@ -9,7 +9,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Loopback TCP server running each client on its own thread. */
@@ -20,9 +22,11 @@ abstract class LoopbackServer(private val name: String, port: Int) {
     }
     val port: Int get() = server.localPort
     private val n = AtomicInteger()
-    private val exec: ExecutorService = Executors.newCachedThreadPool { r ->
-        Thread(r, "$name-${n.incrementAndGet()}").apply { isDaemon = true }
-    }
+    // Bounded: a misbehaving local client must not be able to spawn threads without limit.
+    private val exec: ExecutorService = ThreadPoolExecutor(
+        0, MAX_CLIENTS, 60, TimeUnit.SECONDS, SynchronousQueue(),
+        { r -> Thread(r, "$name-${n.incrementAndGet()}").apply { isDaemon = true } },
+    )
     @Volatile private var running = true
 
     /** Optional check of the connecting peer (e.g. "is it our own process?"). */
@@ -39,11 +43,16 @@ abstract class LoopbackServer(private val name: String, port: Int) {
                     closeQuietly(s)
                     continue
                 }
-                s.tcpNoDelay = true
-                exec.execute {
-                    try { handle(s) } catch (e: Exception) {
-                        Log.d(name, "client error ${e.javaClass.simpleName}")
-                    } finally { closeQuietly(s) }
+                try {
+                    s.tcpNoDelay = true
+                    exec.execute {
+                        try { handle(s) } catch (e: Throwable) {
+                            Log.d(name, "client error ${e.javaClass.simpleName}")
+                        } finally { closeQuietly(s) }
+                    }
+                } catch (e: Exception) {
+                    // pool is full or shutting down, or the socket is already dead
+                    closeQuietly(s)
                 }
             }
         }, "$name-accept").apply { isDaemon = true; start() }
@@ -56,6 +65,10 @@ abstract class LoopbackServer(private val name: String, port: Int) {
         running = false
         closeQuietly(server)
         exec.shutdownNow()
+    }
+
+    private companion object {
+        const val MAX_CLIENTS = 512
     }
 }
 
@@ -79,12 +92,8 @@ class TgSocksServer(private val bridge: TgBridge, port: Int = 0) : LoopbackServe
         val ip: ByteArray = when (req[3].toInt()) {
             1 -> ByteArray(4).also { i.readFully(it) }
             4 -> ByteArray(16).also { i.readFully(it) }
-            3 -> {
-                val l = i.read()
-                val name = ByteArray(l); i.readFully(name)
-                runCatching { InetAddress.getByName(String(name, Charsets.US_ASCII)).address }.getOrNull()
-                    ?: run { o.write(byteArrayOf(5, 4, 0, 1, 0, 0, 0, 0, 0, 0)); return }
-            }
+            // Domain names are never sent here by byedpi; refusing them also means this port
+            // cannot be used to make the app resolve arbitrary names.
             else -> { o.write(byteArrayOf(5, 8, 0, 1, 0, 0, 0, 0, 0, 0)); return }
         }
         val pb = ByteArray(2); i.readFully(pb)
@@ -113,7 +122,9 @@ class MtProtoProxyServer(private val bridge: TgBridge, port: Int, private val se
         fun newSecret(): String = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
 
         fun parseSecret(hex: String): ByteArray? {
-            val h = hex.trim().lowercase().removePrefix("dd")
+            var h = hex.trim().lowercase()
+            // "dd" + 32 hex digits is the padded-secret form; a bare 32-digit secret may itself start with "dd".
+            if (h.length == 34 && h.startsWith("dd")) h = h.substring(2)
             if (h.length != 32 || !h.all { it in '0'..'9' || it in 'a'..'f' }) return null
             return ByteArray(16) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
         }

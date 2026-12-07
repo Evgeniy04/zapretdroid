@@ -61,16 +61,21 @@ class MsgSplitter(private val proto: Int) {
                     payload = (first and 0x7F) * 4
                     hdr = 1
                 }
-                if (payload <= 0) return 0
+                if (payload <= 0 || payload > MAX_PACKET) return 0
                 if (avail < hdr + payload) null else hdr + payload
             }
             Obfs.PROTO_INTERMEDIATE, Obfs.PROTO_PADDED_INTERMEDIATE -> {
                 if (avail < 4) return null
                 val payload = (u8(off) or (u8(off + 1) shl 8) or (u8(off + 2) shl 16) or (u8(off + 3) shl 24)) and 0x7FFFFFFF
-                if (payload <= 0) return 0
+                if (payload <= 0 || payload > MAX_PACKET) return 0
                 if (avail < 4 + payload) null else 4 + payload
             }
             else -> 0
         }
+    }
+
+    private companion object {
+        /** Larger declared lengths are not real MTProto packets: stop splitting instead of buffering. */
+        const val MAX_PACKET = 16 * 1024 * 1024
     }
 }

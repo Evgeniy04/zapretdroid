@@ -2,6 +2,7 @@ package io.github.evgeniy04.zapretdroid.core.net
 
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import javax.net.ssl.SNIHostName
@@ -15,6 +16,19 @@ object Net {
 
     @Volatile
     var sslFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+
+    /**
+     * Resolves host names for the app's own connections (the Cloudflare fallback domains).
+     * When set (encrypted DNS is on), names are never looked up through the system resolver.
+     */
+    @Volatile
+    var resolver: ((String) -> InetAddress?)? = null
+
+    fun resolve(host: String): InetAddress {
+        Cidr.parseLiteral(host)?.let { return InetAddress.getByAddress(it) }
+        val r = resolver ?: return InetAddress.getByName(host)
+        return r(host) ?: throw java.net.UnknownHostException("no address")
+    }
 
     fun connect(addr: InetSocketAddress, timeoutMs: Int): Socket {
         val s = socketFactory()

@@ -12,6 +12,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongArray
 import javax.net.ssl.HttpsURLConnection
 
 /**
@@ -29,10 +30,14 @@ class DohServer(
 ) {
     private val socket = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
     val port: Int get() = socket.localPort
+    // core == max: with a bounded queue a ThreadPoolExecutor only grows past its core size when
+    // the queue is full, so a smaller core would serialise queries behind slow ones.
     private val exec: ExecutorService = ThreadPoolExecutor(
-        2, 12, 30, TimeUnit.SECONDS, LinkedBlockingQueue(256),
+        WORKERS, WORKERS, 30, TimeUnit.SECONDS, LinkedBlockingQueue(256),
         { r -> Thread(r, "doh").apply { isDaemon = true } }, ThreadPoolExecutor.DiscardOldestPolicy(),
     ).apply { allowCoreThreadTimeOut(true) }
+    /** Endpoint index -> time until which it is skipped after a failure. */
+    private val badUntil = AtomicLongArray(maxOf(endpoints.size, 1))
     @Volatile private var running = true
     @Volatile private var preferred = 0
     val viaDoh = AtomicLong()
@@ -43,16 +48,24 @@ class DohServer(
     fun start(): DohServer {
         Thread({
             val buf = ByteArray(4096)
+            var errors = 0
             while (running) {
                 val p = DatagramPacket(buf, buf.size)
-                try { socket.receive(p) } catch (e: Exception) { if (running) continue else break }
+                try { socket.receive(p); errors = 0 } catch (e: Exception) {
+                    // closed socket on stop(); anything else must not spin
+                    if (!running || ++errors > 50) break
+                    continue
+                }
                 if (p.length < 12 || !p.address.isLoopbackAddress) continue
                 val q = buf.copyOf(p.length)
                 val from = p.socketAddress
                 try {
                     exec.execute {
-                        val ans = resolve(q)
-                        if (ans != null) runCatching { socket.send(DatagramPacket(ans, ans.size, from)) }
+                        // nothing may escape a pool thread: an uncaught exception kills the app on Android
+                        try {
+                            val ans = resolve(q)
+                            if (ans != null) socket.send(DatagramPacket(ans, ans.size, from))
+                        } catch (_: Throwable) {}
                     }
                 } catch (_: Exception) {}
             }
@@ -62,22 +75,29 @@ class DohServer(
 
     fun resolve(query: ByteArray): ByteArray? {
         val n = endpoints.size
-        for (i in 0 until n) {
-            val idx = (preferred + i) % n
+        val now = System.nanoTime() / 1_000_000
+        // Endpoints that failed recently are skipped, so a network that blocks them costs one
+        // round of timeouts per COOLDOWN_MS instead of several seconds on every query.
+        var order = (0 until n).map { (preferred + it) % n }.filter { badUntil.get(it) <= now }
+        // Without a plain-DNS fallback there is nothing else to try: probe them anyway.
+        if (order.isEmpty() && fallbackServers.isEmpty()) order = (0 until n).map { (preferred + it) % n }
+        for (idx in order) {
             val ans = doh(endpoints[idx], query)
             if (ans != null) {
                 preferred = idx
+                badUntil.set(idx, 0)
                 viaDoh.incrementAndGet()
                 return ans
             }
+            badUntil.set(idx, System.nanoTime() / 1_000_000 + COOLDOWN_MS)
         }
         for (s in fallbackServers) {
             val ans = plain(s, query)
             if (ans != null) {
                 viaPlain.incrementAndGet()
-                val now = System.currentTimeMillis()
-                if (now - lastWarn > 600_000) {
-                    lastWarn = now
+                val t = System.currentTimeMillis()
+                if (t - lastWarn > 600_000) {
+                    lastWarn = t
                     Log.w(TAG, "DoH недоступен, используется обычный DNS")
                 }
                 return ans
@@ -87,12 +107,22 @@ class DohServer(
         return null
     }
 
+    /**
+     * Resolves [host] to IPv4 addresses through this resolver (used for the app's own
+     * connections, so that their names do not go to the network's DNS in clear text).
+     */
+    fun lookup(host: String): List<InetAddress> {
+        val q = buildQuery(host) ?: return emptyList()
+        val ans = resolve(q) ?: return emptyList()
+        return parseA(ans)
+    }
+
     private fun doh(endpoint: String, query: ByteArray): ByteArray? {
         var c: HttpsURLConnection? = null
         return try {
             c = URL(endpoint).openConnection() as HttpsURLConnection
-            c.connectTimeout = 4000
-            c.readTimeout = 4000
+            c.connectTimeout = CONNECT_TIMEOUT_MS
+            c.readTimeout = READ_TIMEOUT_MS
             c.requestMethod = "POST"
             c.doOutput = true
             c.instanceFollowRedirects = false
@@ -128,7 +158,7 @@ class DohServer(
         val ip = Cidr.parseLiteral(server) ?: return null
         return try {
             DatagramSocket().use { s ->
-                s.soTimeout = 3000
+                s.soTimeout = 2000
                 s.send(DatagramPacket(query, query.size, InetAddress.getByAddress(ip), 53))
                 val buf = ByteArray(4096)
                 val p = DatagramPacket(buf, buf.size)
@@ -148,7 +178,12 @@ class DohServer(
 
     companion object {
         private const val TAG = "DoH"
-        const val VIRTUAL_DNS = "10.10.10.53"
+        private const val WORKERS = 12
+        private const val CONNECT_TIMEOUT_MS = 2000
+        private const val READ_TIMEOUT_MS = 3000
+        private const val COOLDOWN_MS = 30_000L
+        /** Inside 198.18.0.0/15 (benchmarking range, never a real LAN or internet address). */
+        const val VIRTUAL_DNS = "198.18.0.53"
         val DEFAULT_ENDPOINTS = listOf("https://8.8.8.8/dns-query", "https://8.8.4.4/dns-query", "https://1.1.1.1/dns-query")
 
         /** Accepts only https://<IP literal>/path endpoints. */
@@ -159,5 +194,56 @@ class DohServer(
                     Cidr.parseLiteral(u.host.removePrefix("[").removeSuffix("]")) != null
                 }.getOrDefault(false)
             }.distinct()
+
+        private val rnd = java.security.SecureRandom()
+
+        /** DNS query for the A records of [host]; null if the name is not a valid host name. */
+        fun buildQuery(host: String): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val id = rnd.nextInt(65536)
+            out.write(id ushr 8); out.write(id and 0xFF)
+            out.write(0x01); out.write(0x00) // recursion desired
+            out.write(0); out.write(1) // one question
+            repeat(6) { out.write(0) }
+            for (label in host.trimEnd('.').split('.')) {
+                val b = label.toByteArray(Charsets.US_ASCII)
+                if (b.isEmpty() || b.size > 63 || !label.all { it.isLetterOrDigit() || it == '-' || it == '_' }) return null
+                out.write(b.size); out.write(b)
+            }
+            out.write(0)
+            out.write(0); out.write(1) // type A
+            out.write(0); out.write(1) // class IN
+            return if (out.size() > 12 + 255 + 4) null else out.toByteArray()
+        }
+
+        /** IPv4 addresses from the answer section of a DNS response (empty on any parse problem). */
+        fun parseA(msg: ByteArray): List<InetAddress> {
+            val res = ArrayList<InetAddress>()
+            try {
+                if (msg.size < 12 || (msg[3].toInt() and 0x0F) != 0) return res
+                fun u16(i: Int) = ((msg[i].toInt() and 0xFF) shl 8) or (msg[i + 1].toInt() and 0xFF)
+                fun skipName(start: Int): Int {
+                    var p = start
+                    while (true) {
+                        val l = msg[p].toInt() and 0xFF
+                        if (l == 0) return p + 1
+                        if (l and 0xC0 == 0xC0) return p + 2
+                        p += 1 + l
+                    }
+                }
+                var p = 12
+                repeat(u16(4)) { p = skipName(p) + 4 }
+                repeat(u16(6)) {
+                    p = skipName(p)
+                    val type = u16(p); val cls = u16(p + 2); val len = u16(p + 8)
+                    p += 10
+                    if (type == 1 && cls == 1 && len == 4) res += InetAddress.getByAddress(msg.copyOfRange(p, p + 4))
+                    p += len
+                }
+            } catch (e: RuntimeException) {
+                // truncated or malformed message: use what was parsed so far
+            }
+            return res
+        }
     }
 }

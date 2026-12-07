@@ -14,7 +14,8 @@ object NetUtil {
     /** True if a VPN network belongs to some other app. */
     fun isForeignVpn(caps: NetworkCapabilities?, ourVpnUp: Boolean): Boolean {
         if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return caps.ownerUid != Process.myUid()
+        // NetworkCapabilities.getOwnerUid() exists only since API 30 (R).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return caps.ownerUid != Process.myUid()
         return !ourVpnUp
     }
 
@@ -44,9 +45,11 @@ object NetUtil {
         return false
     }
 
-    private val vpnIfName = Regex("^(tun|wg|ipsec)\\d+$")
+    // Only tunN: every VpnService-based app gets one. ipsecN is also used by Wi-Fi Calling and
+    // would keep us paused forever; kernel WireGuard (wgN) needs root and is out of scope.
+    private val vpnIfName = Regex("^tun\\d+$")
 
-    /** True if some VPN-like interface (tunN/wgN/ipsecN) is up. Call only while our own tunnel is down. */
+    /** True if some tunN interface is up. Call only while our own tunnel is down. */
     fun vpnInterfacePresent(): Boolean = try {
         java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { ni ->
             vpnIfName.matches(ni.name.lowercase()) &&

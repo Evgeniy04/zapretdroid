@@ -4,6 +4,8 @@ package io.github.evgeniy04.zapretdroid.core.dpi
  * Builds the byedpi command line. Group layout mirrors zapret-discord-youtube's
  * general.bat profiles:
  *
+ *  0. TCP to the tunnel's virtual DNS address -> refused (DNS-over-TLS probes must not leave
+ *     the device; plain UDP DNS to that address is served by the in-app DoH resolver).
  *  1. Telegram address ranges -> handed to the in-app tg-ws-proxy port (SOCKS5).
  *  2. Excluded hosts (list-exclude.txt + user) -> untouched.
  *  3. "Domain Quic"     UDP/443  -> low-TTL fake QUIC Initial (quic_initial_www_google_com.bin)
@@ -32,6 +34,8 @@ data class ByedpiOptions(
     val maxConn: Int = 1024,
     /** Refuse IPv6 destinations (apps then fall back to IPv4 inside the tunnel). */
     val ipv4Only: Boolean = false,
+    /** The tunnel's virtual DNS address (served over UDP by the in-app resolver), if any. */
+    val virtualDns: String? = null,
 )
 
 object ByedpiConfig {
@@ -40,18 +44,22 @@ object ByedpiConfig {
         a += listOf("--ip", "127.0.0.1", "--port", o.listenPort.toString())
         a += listOf("--max-conn", o.maxConn.toString())
         a += listOf("--buf-size", "16384")
-        if (o.ipv4Only) a += listOf("--conn-ip", "0.0.0.0")
+        // Global switch (byedpi's --conn-ip is per group and would only cover the first one).
+        if (o.ipv4Only) a += "--no-ipv6"
         a += listOf("--debug", "0")
-        // TCP timeout used by the "torst" trigger to detect blocking.
-        a += listOf("--tcp-timeout", "5")
-        // Remember which group worked for an IP (28 h, byedpi default).
-        a += listOf("--cache-ttl", "100800")
+        // TCP timeout used by the "torst" trigger to detect blocking. ":1" lifts it as soon as the
+        // server has answered, so a short radio outage does not kill established connections.
+        a += listOf("--tcp-timeout", "5:1")
 
         var first = true
         fun group(detect: String = "none") {
             if (first) first = false else a += listOf("--auto", detect)
         }
 
+        if (o.virtualDns != null) {
+            group()
+            a += listOf("--ipset", ":" + o.virtualDns, "--rst")
+        }
         if (o.tgSocksPort != null && o.tgIpsetFile != null) {
             group()
             a += listOf("--ipset", o.tgIpsetFile, "--connect-to", "socks5://127.0.0.1:${o.tgSocksPort}")
@@ -80,11 +88,72 @@ object ByedpiConfig {
             group(if (i == 0) "none" else "torst,ssl_err")
             a += listOf("--proto", "tls,http")
             if (!o.allHosts) a += listOf("--hosts", o.hostsFile)
+            // Remember which group worked for an address for 28 h (per-group option in byedpi).
+            a += listOf("--cache-ttl", "100800")
             a += args
         }
         // default group: no desync
         group()
         return a
+    }
+
+    class Sanitized(val kept: List<String>, val rejected: List<String>)
+
+    // Desync options a user-entered strategy may contain: long name -> short name.
+    private val VALUE_OPTS = mapOf(
+        "split" to 's', "disorder" to 'd', "oob" to 'o', "disoob" to 'q', "fake" to 'f',
+        "fake-sni" to 'n', "ttl" to 't', "fake-offset" to 'O', "fake-tls-mod" to 'Q',
+        "oob-data" to 'e', "mod-http" to 'M', "tlsrec" to 'r', "tlsminor" to 'm',
+        "udp-fake" to 'a', "def-ttl" to 'g', "round" to 'R', "auto" to 'A', "auto-mode" to 'L',
+        "tls-timeout" to 'W', "await-int" to 'z', "proto" to 'K', "pf" to 'V', "fake-data" to 'l',
+    )
+    private val FLAG_OPTS = mapOf("md5sig" to 'S', "drop-sack" to 'Y', "wait-send" to 'Z', "tfo" to 'F')
+
+    /**
+     * Keeps only desync options in a user-entered strategy. Everything that would change where
+     * byedpi listens or connects, or make it read/write files (--ip, --port, --connect-to,
+     * --cache-file, --hosts <file>, --fake-data <file> ...), is dropped and reported.
+     */
+    fun sanitizeCustomArgs(args: List<String>): Sanitized {
+        val kept = ArrayList<String>()
+        val rejected = ArrayList<String>()
+        val shortValue = VALUE_OPTS.values.toSet()
+        val shortFlag = FLAG_OPTS.values.toSet()
+        fun valueOk(long: String, v: String) = long != "fake-data" || v.startsWith(":")
+        var i = 0
+        while (i < args.size) {
+            val t = args[i++]
+            if (t.startsWith("--") && t.length > 2) {
+                val name = t.substring(2).substringBefore('=')
+                when {
+                    name in FLAG_OPTS && !t.contains('=') -> kept += "--$name"
+                    name in VALUE_OPTS -> {
+                        val v = if (t.contains('=')) t.substringAfter('=') else if (i < args.size) args[i++] else null
+                        if (v != null && valueOk(name, v)) { kept += "--$name"; kept += v } else rejected += "--$name"
+                    }
+                    else -> rejected += "--$name"
+                }
+            } else if (t.startsWith("-") && t.length > 1 && t != "--") {
+                var j = 1
+                while (j < t.length) {
+                    val c = t[j++]
+                    if (c in shortFlag) {
+                        kept += "--" + FLAG_OPTS.entries.first { it.value == c }.key
+                    } else if (c in shortValue) {
+                        val long = VALUE_OPTS.entries.first { it.value == c }.key
+                        val v = if (j < t.length) t.substring(j) else if (i < args.size) args[i++] else null
+                        if (v != null && valueOk(long, v)) { kept += "--$long"; kept += v } else rejected += "-$c"
+                        break
+                    } else {
+                        rejected += "-$c"
+                        break
+                    }
+                }
+            } else {
+                rejected += t.take(24)
+            }
+        }
+        return Sanitized(kept, rejected.distinct())
     }
 
     /** Splits a user-entered argument string (supports simple quotes). */

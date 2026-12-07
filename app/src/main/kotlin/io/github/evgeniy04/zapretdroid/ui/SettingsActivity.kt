@@ -7,6 +7,7 @@ import android.widget.Spinner
 import android.widget.Toast
 import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Prefs
+import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
 import io.github.evgeniy04.zapretdroid.core.net.Cidr
 import io.github.evgeniy04.zapretdroid.core.tg.TgConfig
@@ -60,9 +61,13 @@ class SettingsActivity : Activity() {
         net.addView(Ui.text(this, "Серверы DoH (https://IP/путь, через запятую):", 13f))
         val dohUrls = Ui.edit(this, p.dohEndpoints, "https://8.8.8.8/dns-query")
         net.addView(dohUrls)
-        net.addView(Ui.text(this, "Обычные DNS-серверы (запасные, если DoH недоступен или выключен):", 13f))
+        net.addView(Ui.text(this, "Обычные DNS-серверы (используются, если DoH выключен или недоступен):", 13f))
         val dns = Ui.edit(this, p.dnsServers, "8.8.8.8, 8.8.4.4")
         net.addView(dns)
+        val dnsFallback = Ui.check(this, "Если DoH недоступен — использовать обычный DNS (без шифрования)", p.dnsPlainFallback)
+        net.addView(dnsFallback)
+        net.addView(Ui.text(this,
+            "С выключенной галочкой запросы никогда не уходят в открытом виде, но при блокировке DoH-серверов сайты перестанут открываться.", 12f))
         val v6 = Ui.check(this, "Разрешить IPv6 (если сеть его поддерживает)", p.ipv6Mode == "auto")
         net.addView(v6)
         col.addView(net)
@@ -87,7 +92,7 @@ class SettingsActivity : Activity() {
         col.addView(tg)
 
         col.addView(Ui.button(this, "Сохранить") {
-            val dnsOk = dns.text.toString().split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            val dnsOk = dns.text.toString().split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
                 .all { Cidr.parseLiteral(it) != null }
             if (!dnsOk) { Toast.makeText(this, "Некорректный DNS-сервер", Toast.LENGTH_SHORT).show(); return@button }
             val dcText = dc.text.toString().trim()
@@ -98,10 +103,17 @@ class SettingsActivity : Activity() {
             if (port == null || port !in 1024..65535) {
                 Toast.makeText(this, "Порт должен быть 1024–65535", Toast.LENGTH_SHORT).show(); return@button
             }
-            val oldDns = p.dnsServers + p.dohEnabled + p.dohEndpoints; val oldV6 = p.ipv6Mode; val oldTg = p.tgEnabled; val oldDc = p.tgDcRedirects
+            val customText = custom.text.toString().trim()
+            val rejected = ByedpiConfig.sanitizeCustomArgs(ByedpiConfig.splitArgs(customText)).rejected
+            if (modes[spinner.selectedItemPosition] == "custom" && rejected.isNotEmpty()) {
+                Toast.makeText(this, "Недопустимые параметры: ${rejected.joinToString(" ")}. Разрешены только параметры стратегии " +
+                    "(--split, --disorder, --fake, --tlsrec, --oob…).", Toast.LENGTH_LONG).show()
+                return@button
+            }
+            val oldDns = p.dnsServers + p.dohEnabled + p.dohEndpoints + p.dnsPlainFallback; val oldV6 = p.ipv6Mode; val oldTg = p.tgEnabled; val oldDc = p.tgDcRedirects
             val oldCf = p.cfProxy; val oldMt = p.mtprotoEnabled; val oldPort = p.mtprotoPort
             p.strategyMode = modes[spinner.selectedItemPosition]
-            p.customArgs = custom.text.toString().trim()
+            p.customArgs = customText
             p.quicFake = quic.isChecked
             p.discordVoice = voice.isChecked
             p.allHosts = all.isChecked
@@ -112,13 +124,14 @@ class SettingsActivity : Activity() {
             p.dnsServers = dns.text.toString().trim()
             p.dohEnabled = doh.isChecked
             p.dohEndpoints = dohUrls.text.toString().trim()
+            p.dnsPlainFallback = dnsFallback.isChecked
             p.ipv6Mode = if (v6.isChecked) "auto" else "off"
             p.tgEnabled = tgOn.isChecked
             p.tgDcRedirects = dcText
             p.cfProxy = cf.isChecked
             p.mtprotoEnabled = mt.isChecked
             p.mtprotoPort = port
-            val full = oldDns != p.dnsServers + p.dohEnabled + p.dohEndpoints || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
+            val full = oldDns != p.dnsServers + p.dohEnabled + p.dohEndpoints + p.dnsPlainFallback || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
                 oldCf != p.cfProxy || oldMt != p.mtprotoEnabled || oldPort != p.mtprotoPort
             if (full) Controller.reloadConfig() else Controller.reloadDesync()
             Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()

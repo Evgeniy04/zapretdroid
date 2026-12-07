@@ -15,51 +15,85 @@ import io.github.evgeniy04.zapretdroid.ui.MainActivity
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Local VPN: all (or selected) apps' traffic -> tun -> hev-socks5-tunnel -> byedpi SOCKS5.
  * The app itself is excluded from the tunnel, so byedpi / Telegram bridge sockets go out directly.
  */
 class ZapretVpnService : VpnService() {
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "vpn-worker") }
     @Volatile private var tun: ParcelFileDescriptor? = null
     @Volatile private var engine: Engine? = null
     @Volatile private var hevRunning = false
+    @Volatile private var destroyed = false
+    /** Bumped on every revoke/stop request, so a setup that is already running can notice and abort. */
+    private val epoch = AtomicInteger(0)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         when (action) {
-            ACTION_STOP -> worker.execute {
-                teardown()
-                Controller.onVpnStopped()
-                stopSelf()
+            ACTION_STOP -> {
+                epoch.incrementAndGet()
+                submit {
+                    teardown()
+                    Controller.onVpnStopped()
+                    // Only stops the service if no newer start command arrived meanwhile.
+                    stopSelf(startId)
+                }
             }
-            ACTION_RESTART -> worker.execute {
-                teardown()
-                setup()
+            ACTION_RESTART -> {
+                val ep = epoch.get()
+                submit {
+                    if (tun != null && !aborted(ep)) {
+                        teardown()
+                        setup(startId, ep)
+                    }
+                }
             }
             else -> {
                 if (action == SERVICE_INTERFACE) {
                     // Started by the system (Always-on VPN).
                     val prefs = Prefs(this)
                     if (!prefs.enabled) prefs.enabled = true
+                    prefs.revokedHold = false
                     Controller.startGuard()
                 }
-                worker.execute { if (tun == null) setup() }
+                // The epoch is taken now, so a stop or revoke that arrives before the worker
+                // gets to this start cancels it.
+                val ep = epoch.get()
+                submit { if (tun == null) setup(startId, ep) }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun setup() {
+    private fun submit(task: () -> Unit) {
+        try {
+            worker.execute {
+                try { task() } catch (t: Throwable) {
+                    AppLog.e("vpn", "сбой сервиса: ${t.javaClass.simpleName}")
+                    runCatching { teardown() }
+                    Controller.onVpnFailed("Внутренняя ошибка сервиса VPN")
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun aborted(myEpoch: Int) = destroyed || epoch.get() != myEpoch
+
+    private fun setup(startId: Int, myEpoch: Int) {
+        if (aborted(myEpoch)) return
         val prefs = Prefs(this)
         val e = Engine(this)
         if (!e.start()) {
             Controller.onVpnFailed("Не удалось запустить движок обхода")
-            stopSelf()
+            stopSelf(startId)
             return
         }
         engine = e
+        if (aborted(myEpoch)) { teardown(); return }
         // IPv6 is always routed into the tunnel, otherwise it would silently bypass the
         // desync (and Telegram bridge) after switching to a network that has IPv6.
         val ipv6 = true
@@ -91,12 +125,13 @@ class ZapretVpnService : VpnService() {
         )
         val pfd = try { b.establish() } catch (ex: Exception) { null }
         if (pfd == null) {
-            e.stop(); engine = null
-            Controller.onVpnFailed("Android не разрешил создать VPN (нет согласия?)")
-            stopSelf()
+            teardown()
+            if (!aborted(myEpoch)) Controller.onVpnFailed("Android не разрешил создать VPN (нет согласия?)")
+            stopSelf(startId)
             return
         }
         tun = pfd
+        if (aborted(myEpoch)) { teardown(); return }
         val cfg = File(filesDir, "hev.yml")
         cfg.writeText(hevConfig(e.socksPort, ipv6))
         val ok = try { TProxy.TProxyStartService(cfg.absolutePath, pfd.fd) } catch (t: Throwable) {
@@ -106,10 +141,12 @@ class ZapretVpnService : VpnService() {
         if (!ok) {
             teardown()
             Controller.onVpnFailed("Не удалось запустить туннель")
-            stopSelf()
+            stopSelf(startId)
             return
         }
         hevRunning = true
+        if (aborted(myEpoch)) { teardown(); return }
+        tunnelUp = true
         AppLog.i("vpn", "туннель поднят")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching { isLockdownEnabled }.getOrDefault(false)) {
             Controller.warning = "В настройках Android включено «Блокировать соединения без VPN» — обход не сможет работать. Отключите эту опцию."
@@ -151,7 +188,10 @@ class ZapretVpnService : VpnService() {
         appendLine("  log-level: error")
     }
 
-    private fun teardown() {
+    /** Returns true if the tunnel was up (i.e. the Controller believes it is running). */
+    private fun teardown(): Boolean {
+        val wasUp = tunnelUp
+        tunnelUp = false
         if (hevRunning) {
             runCatching { TProxy.TProxyStopService() }
             hevRunning = false
@@ -160,17 +200,27 @@ class ZapretVpnService : VpnService() {
         tun = null
         engine?.stop()
         engine = null
+        return wasUp
     }
 
     override fun onRevoke() {
-        worker.execute { teardown() }
-        Controller.onRevoked()
+        epoch.incrementAndGet()
+        // Notify after the teardown and from the worker, so that a start that was just being
+        // reported cannot overtake the revoke on the main thread.
+        submit {
+            teardown()
+            Controller.onRevoked()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        worker.execute { teardown() }
-        worker.shutdown()
+        destroyed = true
+        epoch.incrementAndGet()
+        submit {
+            // Normally everything is already down here; if not, the Controller must learn about it.
+            if (teardown()) Controller.onVpnStopped()
+        }
         super.onDestroy()
     }
 
@@ -179,7 +229,22 @@ class ZapretVpnService : VpnService() {
         const val ACTION_STOP = "io.github.evgeniy04.zapretdroid.STOP"
         const val ACTION_RESTART = "io.github.evgeniy04.zapretdroid.RESTART"
         const val MTU = 8500
-        const val TUN_V4 = "10.10.10.10"
+        // 198.18.0.0/15 is reserved for benchmarking (RFC 2544) and never used by real LANs,
+        // unlike 10.x which may collide with home/corporate networks.
+        const val TUN_V4 = "198.18.0.1"
         const val TUN_V6 = "fd00::10:10:10:10"
+
+        // One worker for all instances of the service: the native tunnel is a process-wide
+        // singleton, so a new instance must not start it while an old one is still stopping it.
+        private val worker: ExecutorService =
+            Executors.newSingleThreadExecutor { r -> Thread(r, "vpn-worker").apply { isDaemon = true } }
+
+        /** True while the tun + hev-socks5-tunnel pair is believed to be up. */
+        @Volatile var tunnelUp = false
+            private set
+
+        /** Watchdog helper: false if the native tunnel thread has died behind our back. */
+        fun tunnelHealthy(): Boolean =
+            tunnelUp && runCatching { TProxy.TProxyIsRunning() }.getOrDefault(true)
     }
 }

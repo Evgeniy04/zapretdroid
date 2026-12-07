@@ -6,7 +6,6 @@ import io.github.evgeniy04.zapretdroid.core.net.readFully
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.SecureRandom
@@ -70,7 +69,8 @@ class RawWebSocket private constructor(private val sock: Socket) {
                 len = 0
                 for (x in b) len = (len shl 8) or (x.toLong() and 0xFF)
             }
-            if (len > MAX_MESSAGE) throw IOException("ws frame too large")
+            // 64-bit lengths with the top bit set come out negative.
+            if (len < 0 || len > MAX_MESSAGE) throw IOException("ws frame too large")
             val masked = (h[1].toInt() and 0x80) != 0
             val mask = if (masked) ByteArray(4).also { input.readFully(it) } else null
             val payload = ByteArray(len.toInt())
@@ -127,7 +127,7 @@ class RawWebSocket private constructor(private val sock: Socket) {
             sni: String? = null, secure: Boolean = true, timeoutMs: Int = 10_000,
         ): RawWebSocket {
             val port = if (secure) 443 else 80
-            val addr = InetSocketAddress(InetAddress.getByName(host), port)
+            val addr = InetSocketAddress(Net.resolve(host), port)
             val raw = Net.connect(addr, minOf(timeoutMs, 10_000))
             var sock: Socket = raw
             try {

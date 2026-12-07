@@ -1,5 +1,6 @@
 package io.github.evgeniy04.zapretdroid.engine
 
+import io.github.evgeniy04.zapretdroid.safely
 import android.content.Context
 import io.github.evgeniy04.zapretdroid.AppLog
 import io.github.evgeniy04.zapretdroid.Prefs
@@ -64,8 +65,9 @@ class Engine(private val ctx: Context) {
                     .onFailure { AppLog.e("engine", "не удалось запустить мост Telegram") }.getOrNull()
             }
             if (prefs.mtprotoEnabled) {
-                val secret = MtProtoProxyServer.parseSecret(prefs.mtprotoSecret)!!
-                mtproto = runCatching { MtProtoProxyServer(b, prefs.mtprotoPort, secret).also { it.start() } }
+                val secret = MtProtoProxyServer.parseSecret(prefs.mtprotoSecret)
+                if (secret == null) AppLog.e("engine", "секрет MTProto-прокси повреждён — локальный прокси не запущен")
+                else mtproto = runCatching { MtProtoProxyServer(b, prefs.mtprotoPort, secret).also { it.start() } }
                     .onFailure { AppLog.e("engine", "порт MTProto-прокси ${prefs.mtprotoPort} занят") }.getOrNull()
             }
             b.pool.warmup()
@@ -74,10 +76,17 @@ class Engine(private val ctx: Context) {
         if (prefs.dohEnabled) {
             val eps = io.github.evgeniy04.zapretdroid.core.net.DohServer.parseEndpoints(prefs.dohEndpoints)
                 .ifEmpty { io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS }
-            val fallback = prefs.dnsServers.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            // Plain DNS is used only when every DoH endpoint is unreachable, and only if allowed.
+            val fallback = if (!prefs.dnsPlainFallback) emptyList()
+            else prefs.dnsServers.split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
             doh = runCatching { io.github.evgeniy04.zapretdroid.core.net.DohServer(eps, fallback).start() }
                 .onFailure { AppLog.e("engine", "не удалось запустить DoH") }.getOrNull()
         }
+        // The app's own name lookups (Cloudflare fallback domains for Telegram) use the same
+        // encrypted resolver instead of the network's DNS.
+        val resolverDoh = doh
+        io.github.evgeniy04.zapretdroid.core.net.Net.resolver =
+            if (resolverDoh != null) { host -> resolverDoh.lookup(host).firstOrNull() } else null
         val dohPort = doh?.port
         val port = ByedpiProcess.freePort()
         val p = ByedpiProcess(ctx, port, { buildArgs(port) }, env = {
@@ -111,6 +120,7 @@ class Engine(private val ctx: Context) {
             customTcpArgs = EngineFiles.customArgs(prefs),
             allHosts = prefs.allHosts,
             ipv4Only = !v6Usable,
+            virtualDns = if (doh != null) io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS else null,
         )
     )
 
@@ -125,17 +135,18 @@ class Engine(private val ctx: Context) {
         bridge?.let { it.pool.reset(); it.pool.warmup() }
         val v6 = computeV6()
         if (v6 != v6Usable) {
-            Thread({
+            Thread({ safely("bg") {
                 synchronized(this) {
                     if (byedpi != null && v6 != v6Usable) { v6Usable = v6; byedpi?.restart() }
                 }
-            }, "v6-switch").apply { isDaemon = true; start() }
+            } }, "v6-switch").apply { isDaemon = true; start() }
         }
     }
 
     @Synchronized
     fun stop() {
         byedpi?.stop(); byedpi = null
+        io.github.evgeniy04.zapretdroid.core.net.Net.resolver = null
         doh?.stop(); doh = null
         tgSocks?.stop(); tgSocks = null
         mtproto?.stop(); mtproto = null

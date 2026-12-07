@@ -50,7 +50,9 @@ class WsPool(@Volatile var config: TgConfig) {
         if (stopped || key in refilling) return
         if (System.currentTimeMillis() < (retryAfter[key] ?: 0)) return
         refilling.add(key)
-        exec.execute { refill(key, ip) }
+        try { exec.execute { refill(key, ip) } } catch (e: java.util.concurrent.RejectedExecutionException) {
+            refilling.remove(key) // shutting down
+        }
     }
 
     private fun refill(key: Key, ip: String) {
@@ -76,6 +78,8 @@ class WsPool(@Volatile var config: TgConfig) {
                     Log.i(TAG, "WS refill failed for DC${key.dc}${if (key.media) "m" else ""}, retry in ${delay / 1000}s")
                 }
             }
+        } catch (e: Throwable) {
+            // e.g. the pool was shut down in the middle of a refill; must not escape the thread
         } finally {
             synchronized(lock) { refilling.remove(key) }
         }

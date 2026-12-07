@@ -1,5 +1,6 @@
 package io.github.evgeniy04.zapretdroid.ui
 
+import io.github.evgeniy04.zapretdroid.safely
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
@@ -25,7 +26,6 @@ import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.engine.EngineFiles
 import io.github.evgeniy04.zapretdroid.engine.ListUpdater
 import io.github.evgeniy04.zapretdroid.engine.StrategyTester
-import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 import io.github.evgeniy04.zapretdroid.vpn.TProxy
 import java.text.DateFormat
 import java.util.Date
@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var tgLinkButton: Button
     private lateinit var recCard: LinearLayout
     private var testProgress: String? = null
+    private var takeOver = false
 
     private val refresher = object : Runnable {
         override fun run() {
@@ -59,7 +60,7 @@ class MainActivity : Activity() {
         val col = Ui.screen(this)
 
         col.addView(Ui.title(this, "ZapretDroid", 24f))
-        col.addView(Ui.text(this, "Обход блокировок Discord, YouTube и др. + ускорение Telegram. Без root, без сторонних серверов, без телеметрии.", 13f))
+        col.addView(Ui.text(this, "Обход блокировок Discord, YouTube и др. + ускорение Telegram. Без root, без собственных серверов и без телеметрии.", 13f))
         col.addView(Ui.spacer(this, 10))
 
         statusCard = Ui.card(this)
@@ -100,8 +101,10 @@ class MainActivity : Activity() {
         col.addView(nav)
 
         col.addView(Ui.text(this,
-            "Конфиденциальность: трафик обрабатывается только на устройстве. Приложение обращается лишь к самим сервисам " +
-                "(Telegram, YouTube, Discord…) и к GitHub для обновления списков — как оригинальные zapret-discord-youtube и tg-ws-proxy. " +
+            "Конфиденциальность: трафик обрабатывается только на устройстве, своих серверов у приложения нет. Само приложение обращается " +
+                "к серверам Telegram (в том числе через его веб-шлюз и резервные адреса за Cloudflare — как tg-ws-proxy), к GitHub за списками доменов, " +
+                "к публичным DNS Google и Cloudflare по шифрованному каналу (DoH) и к нескольким сайтам для проверки доступности. " +
+                "Содержимое переписки остаётся зашифрованным самим Telegram и приложению недоступно. " +
                 "Журнал хранится только в памяти и не содержит адресов и содержимого.", 12f))
 
         handleIntent(intent)
@@ -115,13 +118,22 @@ class MainActivity : Activity() {
     private fun handleIntent(i: Intent?) {
         if (i?.getBooleanExtra(EXTRA_REQUEST_CONSENT, false) == true) {
             i.removeExtra(EXTRA_REQUEST_CONSENT)
-            if (prefs.enabled) {
-                val consent = VpnService.prepare(this)
-                if (consent != null) startActivityForResult(consent, REQ_VPN_RESUME) else Controller.evaluate()
-            }
-            // If the bypass is off, do nothing: the activity is exported and another app
-            // must not be able to switch it on by sending this extra.
+            // The activity is exported, so this extra may come from any app. It is honoured only
+            // when the Controller itself is waiting for consent - it can neither switch the
+            // bypass on nor make us take over somebody else's VPN.
+            if (prefs.enabled && Controller.state == State.NEED_CONSENT) requestConsentOrStart()
         }
+    }
+
+    /** Asks for the VPN consent, but never while another VPN is up (prepare() would disconnect it). */
+    private fun requestConsentOrStart() {
+        if (Controller.foreignVpnNow()) { Controller.evaluate(); return }
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            try { startActivityForResult(consent, REQ_VPN_RESUME) } catch (e: ActivityNotFoundException) {
+                Toast.makeText(this, "На устройстве нет поддержки VPN", Toast.LENGTH_LONG).show()
+            }
+        } else Controller.evaluate()
     }
 
     override fun onResume() {
@@ -145,6 +157,7 @@ class MainActivity : Activity() {
             st == State.RUNNING -> "Работает" to 0xFF2E7D32.toInt()
             st == State.STARTING -> "Запуск…" to 0xFF1565C0.toInt()
             st == State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to 0xFFEF6C00.toInt()
+            st == State.REVOKED -> "Отключено системой" to 0xFFEF6C00.toInt()
             st == State.NEED_CONSENT -> "Нужно разрешение VPN" to 0xFFEF6C00.toInt()
             st == State.ERROR -> "Ошибка" to 0xFFC62828.toInt()
             else -> "Ожидание" to 0xFF1565C0.toInt()
@@ -162,6 +175,7 @@ class MainActivity : Activity() {
         statusDetail.text = details.joinToString("\n")
         toggle.text = if (enabled) "Выключить" else "Включить"
         if (st == State.NEED_CONSENT && enabled) toggle.text = "Разрешить VPN"
+        if (st == State.REVOKED && enabled) toggle.text = "Возобновить"
 
         strategyText.text = "Сейчас: " + EngineFiles.describe(prefs)
         testText.text = testProgress ?: buildString {
@@ -213,12 +227,11 @@ class MainActivity : Activity() {
 
     private fun onToggle() {
         if (prefs.enabled) {
-            if (Controller.state == State.NEED_CONSENT) {
-                val consent = VpnService.prepare(this)
-                if (consent != null) startActivityForResult(consent, REQ_VPN_RESUME) else Controller.evaluate()
-                return
+            when (Controller.state) {
+                State.NEED_CONSENT -> { requestConsentOrStart(); return }
+                State.REVOKED -> Controller.enable()
+                else -> Controller.disable("выключено пользователем")
             }
-            Controller.disable("выключено пользователем")
         } else startEnable()
         refresh()
     }
@@ -227,6 +240,23 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
         }
+        // Ask about the other VPN first: both VpnService.prepare() (when consent was given
+        // earlier) and the system consent dialog disconnect the VPN that is currently active.
+        if (Controller.foreignVpnNow()) {
+            AlertDialog.Builder(this)
+                .setTitle("Активен другой VPN")
+                .setMessage("Android позволяет только один VPN одновременно. Включить обход вместо него сейчас или подождать, " +
+                    "пока другой VPN отключится (тогда обход включится сам)?")
+                .setPositiveButton("Включить сейчас") { _, _ -> takeOver = true; askConsent() }
+                .setNegativeButton("Подождать") { _, _ -> Controller.enable(takeOver = false); firstRun() }
+                .show()
+        } else {
+            takeOver = false
+            askConsent()
+        }
+    }
+
+    private fun askConsent() {
         val consent = VpnService.prepare(this)
         if (consent != null) {
             try {
@@ -250,18 +280,9 @@ class MainActivity : Activity() {
     }
 
     private fun afterConsent() {
-        if (NetUtil.foreignVpnActive(this, false)) {
-            AlertDialog.Builder(this)
-                .setTitle("Активен другой VPN")
-                .setMessage("Android позволяет только один VPN одновременно. Включить обход вместо него сейчас или подождать, " +
-                    "пока другой VPN отключится (тогда обход включится сам)?")
-                .setPositiveButton("Включить сейчас") { _, _ -> Controller.enable(takeOver = true); firstRun() }
-                .setNegativeButton("Подождать") { _, _ -> Controller.enable(takeOver = false); firstRun() }
-                .show()
-        } else {
-            Controller.enable()
-            firstRun()
-        }
+        Controller.enable(takeOver = takeOver)
+        takeOver = false
+        firstRun()
     }
 
     private fun firstRun() {
@@ -284,7 +305,7 @@ class MainActivity : Activity() {
         testProgress = "Подбор стратегии…"
         refresh()
         val app = applicationContext
-        Thread({
+        Thread({ safely("bg") {
             val report = StrategyTester.run(app) { msg -> handler.post { testProgress = msg; refresh() } }
             handler.post {
                 testProgress = null
@@ -303,20 +324,20 @@ class MainActivity : Activity() {
                 }
                 refresh()
             }
-        }, "tester-ui").apply { isDaemon = true; start() }
+        } }, "tester-ui").apply { isDaemon = true; start() }
     }
 
     private fun updateLists() {
         Toast.makeText(this, "Обновление списков…", Toast.LENGTH_SHORT).show()
         val app = applicationContext
-        Thread({
+        Thread({ safely("bg") {
             val changed = ListUpdater.update(app)
             if (changed) Controller.reloadDesync()
             handler.post {
                 Toast.makeText(this, if (Prefs(app).lastListUpdate > System.currentTimeMillis() - 60_000)
                     "Списки обновлены" else "Не удалось обновить списки", Toast.LENGTH_SHORT).show()
             }
-        }, "lists-ui").apply { isDaemon = true; start() }
+        } }, "lists-ui").apply { isDaemon = true; start() }
     }
 
     private fun requestBatteryExemption() {

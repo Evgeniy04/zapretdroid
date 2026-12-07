@@ -49,3 +49,15 @@ object Mask {
             if (v.endsWith(".txt") || v.endsWith(".bin") || v.endsWith(".so") || v.endsWith(".kt")) v else "<host>"
         }
 }
+
+/**
+ * Runs a background task so that nothing escapes the thread: on Android an uncaught
+ * exception in any thread (even an interrupted sleep in a pool worker) kills the whole app.
+ */
+inline fun safely(tag: String, block: () -> Unit) {
+    try {
+        block()
+    } catch (t: Throwable) {
+        if (t !is InterruptedException) AppLog.w(tag, "сбой фоновой задачи: ${t.javaClass.simpleName}")
+    }
+}

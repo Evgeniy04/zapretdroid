@@ -2,7 +2,6 @@ package io.github.evgeniy04.zapretdroid.vpn
 
 import android.app.PendingIntent
 import android.content.Intent
-import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -23,20 +22,23 @@ class ZapretTileService : TileService() {
     }
 
     override fun onClick() {
-        if (Controller.prefs.enabled) {
+        if (Controller.prefs.enabled && Controller.state != Controller.State.REVOKED) {
             Controller.disable("выключено плиткой")
-        } else if (VpnService.prepare(this) != null) {
-            val i = Intent(this, MainActivity::class.java)
-                .putExtra(MainActivity.EXTRA_REQUEST_CONSENT, true)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (Build.VERSION.SDK_INT >= 34) {
-                startActivityAndCollapse(PendingIntent.getActivity(this, 3, i, PendingIntent.FLAG_IMMUTABLE))
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(i)
-            }
         } else {
+            // The Controller decides whether it is safe to start (it never calls
+            // VpnService.prepare() while another VPN is up, as that would disconnect it).
             Controller.enable()
+            if (Controller.state == Controller.State.NEED_CONSENT) {
+                val i = Intent(this, MainActivity::class.java)
+                    .putExtra(MainActivity.EXTRA_REQUEST_CONSENT, true)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startActivityAndCollapse(PendingIntent.getActivity(this, 3, i, PendingIntent.FLAG_IMMUTABLE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    startActivityAndCollapse(i)
+                }
+            }
         }
         refresh()
     }
@@ -50,6 +52,7 @@ class ZapretTileService : TileService() {
             t.subtitle = when (Controller.state) {
                 Controller.State.RUNNING -> "работает"
                 Controller.State.PAUSED_OTHER_VPN -> "пауза"
+                Controller.State.REVOKED -> "отключено системой"
                 Controller.State.NEED_CONSENT -> "нужно разрешение"
                 Controller.State.ERROR -> "ошибка"
                 else -> if (on) "запуск" else "выкл"

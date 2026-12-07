@@ -1,5 +1,6 @@
 package io.github.evgeniy04.zapretdroid.engine
 
+import io.github.evgeniy04.zapretdroid.safely
 import android.content.Context
 import io.github.evgeniy04.zapretdroid.AppLog
 import io.github.evgeniy04.zapretdroid.Mask
@@ -52,7 +53,7 @@ class ByedpiProcess(
             return false
         }
         proc = p
-        Thread({
+        Thread({ safely("bg") {
             try {
                 p.inputStream.bufferedReader().forEachLine { l ->
                     synchronized(lines) {
@@ -63,7 +64,7 @@ class ByedpiProcess(
             } catch (_: Exception) {}
             val code = runCatching { p.waitFor() }.getOrDefault(-1)
             if (!stopping && proc === p) onUnexpectedExit(code)
-        }, "$tag-out").apply { isDaemon = true; start() }
+        } }, "$tag-out").apply { isDaemon = true; start() }
         if (!waitPort(port, 4000)) {
             AppLog.e(tag, "byedpi не открыл порт (код ${runCatching { p.exitValue() }.getOrNull() ?: "?"})")
             return false
@@ -78,13 +79,13 @@ class ByedpiProcess(
         if (now - firstCrashAt > 120_000) { firstCrashAt = now; crashes = 0 }
         crashes++
         val delay = minOf(1000L shl minOf(crashes - 1, 6), 60_000L)
-        Thread({
+        Thread({ safely("bg") {
             try { Thread.sleep(delay) } catch (_: InterruptedException) { return@Thread }
             if (!stopping) {
                 AppLog.i(tag, "перезапуск byedpi (попытка $crashes)")
                 spawn()
             }
-        }, "$tag-restart").apply { isDaemon = true; start() }
+        } }, "$tag-restart").apply { isDaemon = true; start() }
     }
 
     fun stop() {
@@ -92,10 +93,10 @@ class ByedpiProcess(
         val p = proc ?: return
         proc = null
         runCatching { p.destroy() }
-        Thread({
+        Thread({ safely("bg") {
             try { Thread.sleep(1500) } catch (_: InterruptedException) {}
             runCatching { p.exitValue() }.onFailure { runCatching { p.destroyForcibly() } }
-        }, "$tag-kill").apply { isDaemon = true; start() }
+        } }, "$tag-kill").apply { isDaemon = true; start() }
     }
 
     /** Restarts with fresh arguments on the same port. */
