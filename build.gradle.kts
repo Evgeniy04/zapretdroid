@@ -5,7 +5,7 @@ buildscript {
         gradlePluginPortal()
     }
     dependencies {
-        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0")
         if (System.getenv("ZD_CORE_ONLY") == null) classpath("com.android.tools.build:gradle:8.7.3")
     }
 }
