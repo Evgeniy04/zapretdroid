@@ -1,0 +1,59 @@
+# Как перенести новый релиз zapret-discord-youtube или tg-ws-proxy
+
+Приложение разделено так, чтобы обновления в основном были правкой данных, а не логики.
+
+## Что обновляется само, без новой версии приложения
+
+| Что | Откуда | Как часто | Где в коде |
+|---|---|---|---|
+| `list-general.txt`, `list-google.txt`, `list-exclude.txt` | `raw.githubusercontent.com/Flowseal/zapret-discord-youtube/main/lists/` | раз в неделю или кнопкой «Обновить списки» | `core/.../dpi/HostLists.kt`, `app/.../engine/ListUpdater.kt` |
+| Домены CF-прокси для Telegram | `raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt` | там же | `core/.../tg/CfProxy.kt` |
+
+Скачанные файлы проверяются (не HTML, достаточно записей); при ошибке остаются старые.
+
+## Новый релиз zapret-discord-youtube
+
+1. Скопируйте `lists/*.txt` в `app/src/main/assets/lists/` (это встроенные списки «из коробки»).
+2. Если появились новые фейковые блобы, которые используются в UDP-профилях (QUIC, Discord voice),
+   положите их в `app/src/main/assets/bin/` и поправьте имена в `app/.../engine/EngineFiles.kt`.
+3. Стратегии. Профили `general*.bat` используют WinDivert и подделку пакетов (seqovl, fake с плохим
+   seq/ack/ts), что на Android без root невозможно. Поэтому каждая стратегия переводится в аналог byedpi
+   в `core/.../dpi/Strategies.kt` — это просто список `Strategy(id, title, basedOn, args)`.
+   Соответствие приёмов:
+   - `multisplit pos=N` → `--split N` (позиции: `+s` — от SNI, `+sm` — середина SNI);
+   - `multidisorder` → `--disorder`;
+   - `fake ... repeats=K` → `--fake -1 --ttl 4..8` (фейк с низким TTL вместо плохого seq);
+   - `hostfakesplit host=X` → `--split 1 --fake 1+s --fake-sni X`;
+   - `seqovl` → ближайший аналог `--tlsrec 1+s` (разбиение TLS-записи);
+   - UDP `fake blob=quic_*` → группа `--proto udp --pf 443 --udp-fake N --fake-data <bin>` (`ByedpiConfig.kt`).
+   Справка по параметрам: `third_party/byedpi/README.md`.
+4. Новые порты/группы (как «Discord Voice») добавляются в `core/.../dpi/ByedpiConfig.kt`.
+5. `ZD_CORE_ONLY=1 ./gradlew :core:test`, затем push — APK соберётся в Actions.
+
+Порядок стратегий не важен для пользователя: встроенный тест («Подобрать стратегию» и автопроверки)
+сам выбирает работающие в текущей сети.
+
+## Новый релиз tg-ws-proxy
+
+Сравните `proxy/*.py` между тегами (`git diff v1.12.0 vX.Y.Z -- proxy`). Карта модулей:
+
+| tg-ws-proxy | ZapretDroid |
+|---|---|
+| `utils.py` (константы, `DC_DEFAULT_IPS`, `ws_domains`) | `core/.../tg/TelegramNet.kt`, `Obfs.kt` |
+| `config.py` (DC→IP по умолчанию, CF-домены) | `core/.../tg/TgConfig.kt`, `CfProxy.kt` |
+| `tg_ws_proxy.py` (handshake, relay init) | `core/.../tg/Obfs.kt`, `TgBridge.kt` |
+| `bridge.py` (`MsgSplitter`, fallback-цепочка) | `core/.../tg/MsgSplitter.kt`, `TgBridge.kt` |
+| `raw_websocket.py` | `core/.../tg/RawWebSocket.kt` |
+| `pool.py` (пул WS, domain fronting SNI) | `core/.../tg/WsPool.kt` |
+| `cf_websocket.py`, `balancer.py` | `core/.../tg/CfProxy.kt` |
+
+Не перенесены (пока): `cf_h2.py` (HTTP/2 для медиа через CF), `fake_tls.py` (маскировка серверной
+стороны — на телефоне не нужна), CF Worker. Частые изменения — новые IP/домены DC, SNI для fronting,
+значения по умолчанию `dc_redirects`: это константы в перечисленных файлах.
+
+Тесты протокола: `core/src/test/.../CoreTest.kt` (раундтрип obfuscated2, сплиттер, декодер доменов).
+
+## Движки
+
+`third_party/byedpi` и `third_party/hev-socks5-tunnel` — git submodules. Обновление:
+`git -C third_party/byedpi fetch && git -C third_party/byedpi checkout <commit>`, затем commit.
