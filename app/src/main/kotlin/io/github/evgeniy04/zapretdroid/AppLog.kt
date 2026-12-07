@@ -1,0 +1,51 @@
+package io.github.evgeniy04.zapretdroid
+
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+
+/**
+ * In-memory event log (never written to disk). Only coarse events are recorded:
+ * no host names, IP addresses or traffic content.
+ */
+object AppLog {
+    private const val MAX = 300
+    private val buf = ArrayDeque<String>()
+    private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    @Volatile var debuggable = false
+
+    @Synchronized
+    fun add(level: Char, tag: String, msg: String) {
+        val line = "${fmt.format(Date())} $level/$tag: ${Mask.apply(msg)}"
+        buf.addLast(line)
+        while (buf.size > MAX) buf.removeFirst()
+        if (debuggable && (level == 'W' || level == 'E')) android.util.Log.println(
+            if (level == 'E') android.util.Log.ERROR else android.util.Log.WARN, "ZD-$tag", line
+        )
+    }
+
+    fun i(tag: String, msg: String) = add('I', tag, msg)
+    fun w(tag: String, msg: String) = add('W', tag, msg)
+    fun e(tag: String, msg: String) = add('E', tag, msg)
+
+    @Synchronized
+    fun dump(): String = buf.joinToString("\n")
+
+    @Synchronized
+    fun clear() = buf.clear()
+}
+
+/** Masks anything that looks like an IP address or a host name. */
+object Mask {
+    private val ipv4 = Regex("\\b\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?\\b")
+    private val ipv6 = Regex("\\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){2,7}\\b")
+    private val host = Regex("\\b([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}\\b")
+
+    fun apply(s: String): String =
+        host.replace(ipv6.replace(ipv4.replace(s, "<ip>"), "<ip6>")) { m ->
+            // keep obviously technical tokens such as file names
+            val v = m.value
+            if (v.endsWith(".txt") || v.endsWith(".bin") || v.endsWith(".so") || v.endsWith(".kt")) v else "<host>"
+        }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shield with a forward arrow: "pass through". -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26 L76,34 L76,52 C76,66 66.5,77.5 54,82 C41.5,77.5 32,66 32,52 L32,34 Z" />
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M44,51 L58,51 L58,44 L70,55 L58,66 L58,59 L44,59 Z" />
+</vector>

@@ -1,0 +1,71 @@
+package io.github.evgeniy04.zapretdroid.engine
+
+import android.content.Context
+import io.github.evgeniy04.zapretdroid.Prefs
+import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
+import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
+import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
+import io.github.evgeniy04.zapretdroid.core.dpi.Strategy
+import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
+import java.io.File
+
+/** Files handed to byedpi (all inside the app's private storage). */
+class EngineFiles(private val ctx: Context) {
+    val dir = File(ctx.filesDir, "engine").apply { mkdirs() }
+    val listsDir = File(ctx.filesDir, "lists").apply { mkdirs() }
+    val hosts = File(dir, "hosts.txt")
+    val exclude = File(dir, "exclude.txt")
+    val tgIpset = File(dir, "tg.txt")
+    val quic = File(dir, "quic_initial_www_google_com.bin")
+    val stun = File(dir, "stun.bin")
+
+    /** Text of an upstream list: downloaded copy if present, otherwise the bundled asset. */
+    fun listText(name: String): String {
+        val f = File(listsDir, name)
+        if (f.isFile && f.length() > 0) return runCatching { f.readText() }.getOrDefault("")
+        return runCatching { ctx.assets.open("lists/$name").bufferedReader().use { it.readText() } }.getOrDefault("")
+    }
+
+    fun prepare(prefs: Prefs) {
+        val desync = LinkedHashSet<String>()
+        desync += HostLists.parse(listText("list-general.txt"))
+        desync += HostLists.parse(listText("list-google.txt"))
+        desync += HostLists.parse(prefs.userHosts)
+        val excl = LinkedHashSet<String>()
+        excl += HostLists.parse(listText("list-exclude.txt"))
+        excl += HostLists.parse(prefs.userExclude)
+        excl.removeAll(HostLists.parse(prefs.userHosts).toSet())
+        hosts.writeText(desync.joinToString("\n", postfix = "\n"))
+        exclude.writeText(excl.joinToString("\n", postfix = "\n"))
+        tgIpset.writeText(TelegramNet.RANGES.joinToString("\n", postfix = "\n"))
+        copyAsset("bin/quic_initial_www_google_com.bin", quic)
+        copyAsset("bin/stun.bin", stun)
+    }
+
+    private fun copyAsset(name: String, to: File) {
+        runCatching { ctx.assets.open(name).use { i -> to.outputStream().use { i.copyTo(it) } } }
+    }
+
+    fun hasExclude() = exclude.isFile && exclude.length() > 1
+
+    companion object {
+        /** TCP strategy chain for the current settings. */
+        fun chain(prefs: Prefs): List<Strategy> {
+            val mode = prefs.strategyMode
+            if (mode != "auto" && mode != "custom") {
+                Strategies.byId(mode)?.let { return listOf(it) }
+            }
+            val tested = prefs.testedChain.mapNotNull { Strategies.byId(it) }
+            return tested.ifEmpty { Strategies.defaultChain.mapNotNull { Strategies.byId(it) } }
+        }
+
+        fun customArgs(prefs: Prefs): List<String>? =
+            if (prefs.strategyMode == "custom") ByedpiConfig.splitArgs(prefs.customArgs).takeIf { it.isNotEmpty() } else null
+
+        fun describe(prefs: Prefs): String = when (prefs.strategyMode) {
+            "custom" -> "свои аргументы"
+            "auto" -> "авто: " + chain(prefs).joinToString(" → ") { it.title }
+            else -> chain(prefs).firstOrNull()?.title ?: prefs.strategyMode
+        }
+    }
+}

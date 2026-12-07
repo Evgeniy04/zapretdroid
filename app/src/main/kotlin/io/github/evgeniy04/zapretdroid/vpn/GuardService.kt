@@ -1,0 +1,234 @@
+package io.github.evgeniy04.zapretdroid.vpn
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import io.github.evgeniy04.zapretdroid.App
+import io.github.evgeniy04.zapretdroid.AppLog
+import io.github.evgeniy04.zapretdroid.Controller
+import io.github.evgeniy04.zapretdroid.Controller.State
+import io.github.evgeniy04.zapretdroid.Prefs
+import io.github.evgeniy04.zapretdroid.R
+import io.github.evgeniy04.zapretdroid.engine.EngineFiles
+import io.github.evgeniy04.zapretdroid.engine.ListUpdater
+import io.github.evgeniy04.zapretdroid.engine.StrategyTester
+import io.github.evgeniy04.zapretdroid.ui.MainActivity
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * Foreground "guard" that lives while the user wants the bypass on. It watches for
+ * other VPNs (pause/resume), network changes, runs health checks and list updates,
+ * and owns the single status notification.
+ */
+class GuardService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val bg = Executors.newSingleThreadExecutor { r -> Thread(r, "guard-bg").apply { isDaemon = true } }
+    private lateinit var prefs: Prefs
+    private lateinit var cm: ConnectivityManager
+    private val vpnNets = ConcurrentHashMap<Network, Boolean>()
+    private var registered = false
+    private val listener: () -> Unit = { handler.post { updateNotification() } }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = Prefs(this)
+        cm = getSystemService(ConnectivityManager::class.java)!!
+        goForeground()
+        Controller.addListener(listener)
+        registerCallbacks()
+        handler.postDelayed(healthTick, HEALTH_INTERVAL)
+        handler.postDelayed(listsTick, 60_000)
+    }
+
+    private fun goForeground() {
+        val n = buildNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, n)
+            }
+        } catch (e: Exception) {
+            AppLog.w("guard", "не удалось перейти в foreground: ${e.javaClass.simpleName}")
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISABLE) {
+            Controller.disable("выключено из уведомления")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!prefs.enabled) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // initial foreign VPN snapshot
+        Controller.onForeignVpnChanged(NetUtil.foreignVpnActive(this, Controller.vpnUp || Controller.state == State.STARTING))
+        Controller.evaluate()
+        updateNotification()
+        return START_STICKY
+    }
+
+    private val vpnCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val ours = Controller.vpnUp || Controller.state == State.STARTING
+            vpnNets[network] = NetUtil.isForeignVpn(caps, ours)
+            publishForeign()
+        }
+
+        override fun onLost(network: Network) {
+            vpnNets.remove(network)
+            publishForeign()
+        }
+    }
+
+    private fun publishForeign() {
+        val present = vpnNets.values.any { it }
+        handler.post { Controller.onForeignVpnChanged(present) }
+    }
+
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        private var last: Network? = null
+        override fun onAvailable(network: Network) {
+            if (network != last) {
+                last = network
+                handler.removeCallbacks(netChanged)
+                handler.postDelayed(netChanged, 2000)
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (network == last) last = null
+        }
+    }
+
+    private val netChanged = Runnable {
+        Controller.onNetworkChanged()
+        handler.removeCallbacks(healthTick)
+        handler.postDelayed(healthTick, 20_000)
+    }
+
+    private fun registerCallbacks() {
+        try {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm.registerNetworkCallback(req, vpnCallback)
+            cm.registerDefaultNetworkCallback(defaultCallback)
+            registered = true
+        } catch (e: Exception) {
+            AppLog.w("guard", "не удалось подписаться на сетевые события: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private val healthTick: Runnable = object : Runnable {
+        override fun run() {
+            handler.removeCallbacks(this)
+            handler.postDelayed(this, HEALTH_INTERVAL)
+            if (!prefs.healthChecks) return
+            val e = Controller.engine ?: return
+            if (!Controller.vpnUp || StrategyTester.isRunning) return
+            bg.execute { healthCheck(e.socksPort) }
+        }
+    }
+
+    private fun healthCheck(port: Int) {
+        if (port <= 0 || !NetUtil.hasInternet(this)) return
+        val (ok, total) = StrategyTester.quickCheck(port)
+        if (ok * 3 >= total * 2) return // at least 2 of 3 fine
+        AppLog.w("guard", "проверка доступности: $ok/$total — возможно, стратегия перестала работать")
+        if (prefs.strategyMode != "auto") return
+        val key = NetUtil.networkKey(this)
+        if (System.currentTimeMillis() - prefs.lastAutoTestAt(key) < 6 * 3600_000L) return
+        prefs.setLastAutoTestAt(key, System.currentTimeMillis())
+        val before = prefs.testedChain
+        val report = StrategyTester.run(this) ?: return
+        if (report.chain.isNotEmpty() && report.chain != before) {
+            AppLog.i("guard", "найдена новая стратегия: ${EngineFiles.describe(prefs)}")
+            Controller.engine?.reloadDesync()
+        }
+    }
+
+    private val listsTick: Runnable = object : Runnable {
+        override fun run() {
+            handler.removeCallbacks(this)
+            handler.postDelayed(this, 6 * 3600_000L)
+            if (!ListUpdater.isDue(prefs) || !NetUtil.hasInternet(this@GuardService)) return
+            bg.execute {
+                if (ListUpdater.update(this@GuardService)) Controller.engine?.reloadDesync()
+            }
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val st = Controller.state
+        val (title, text) = when (st) {
+            State.RUNNING -> "Обход работает" to EngineFiles.describe(prefs)
+            State.STARTING -> "Запуск…" to ""
+            State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to "Включится сам, когда другой VPN отключится"
+            State.NEED_CONSENT -> "Нужно подтверждение" to "Нажмите, чтобы разрешить VPN-подключение"
+            State.ERROR -> "Ошибка" to Controller.detail
+            State.OFF -> "Ожидание" to Controller.detail
+        }
+        val open = PendingIntent.getActivity(
+            this, 1,
+            Intent(this, MainActivity::class.java).apply {
+                if (st == State.NEED_CONSENT) putExtra(MainActivity.EXTRA_REQUEST_CONSENT, true)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val off = PendingIntent.getService(
+            this, 2, Intent(this, GuardService::class.java).setAction(ACTION_DISABLE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Builder(this, if (st == State.NEED_CONSENT) App.CH_ALERT else App.CH_STATUS)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .addAction(Notification.Action.Builder(null, "Выключить", off).build())
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!prefs.enabled) return
+        runCatching { getSystemService(NotificationManager::class.java)!!.notify(NOTIF_ID, buildNotification()) }
+    }
+
+    override fun onDestroy() {
+        Controller.removeListener(listener)
+        handler.removeCallbacksAndMessages(null)
+        if (registered) {
+            runCatching { cm.unregisterNetworkCallback(vpnCallback) }
+            runCatching { cm.unregisterNetworkCallback(defaultCallback) }
+        }
+        bg.shutdownNow()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val NOTIF_ID = 1
+        const val ACTION_DISABLE = "io.github.evgeniy04.zapretdroid.DISABLE"
+        const val HEALTH_INTERVAL = 30 * 60_000L
+    }
+}
