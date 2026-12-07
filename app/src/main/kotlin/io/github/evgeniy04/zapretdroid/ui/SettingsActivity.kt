@@ -70,6 +70,11 @@ class SettingsActivity : Activity() {
             "С выключенной галочкой запросы никогда не уходят в открытом виде, но при блокировке DoH-серверов сайты перестанут открываться.", 12f))
         val v6 = Ui.check(this, "Разрешить IPv6 (если сеть его поддерживает)", p.ipv6Mode == "auto")
         net.addView(v6)
+        val hiddenVpn = Ui.check(this, "Не ждать VPN, который не касается этого приложения", p.ignoreHiddenVpn)
+        net.addView(hiddenVpn)
+        net.addView(Ui.text(this,
+            "Для VPN рабочего профиля: он работает отдельно и обходу не мешает. Не включайте, если пользуетесь обычным VPN, " +
+                "в котором ZapretDroid добавлен в исключения, — тогда при включении обхода такой VPN будет отключён.", 12f))
         col.addView(net)
 
         // ---- telegram ----
@@ -125,6 +130,8 @@ class SettingsActivity : Activity() {
             p.dohEnabled = doh.isChecked
             p.dohEndpoints = dohUrls.text.toString().trim()
             p.dnsPlainFallback = dnsFallback.isChecked
+            val hiddenChanged = p.ignoreHiddenVpn != hiddenVpn.isChecked
+            p.ignoreHiddenVpn = hiddenVpn.isChecked
             p.ipv6Mode = if (v6.isChecked) "auto" else "off"
             p.tgEnabled = tgOn.isChecked
             p.tgDcRedirects = dcText
@@ -134,6 +141,7 @@ class SettingsActivity : Activity() {
             val full = oldDns != p.dnsServers + p.dohEnabled + p.dohEndpoints + p.dnsPlainFallback || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
                 oldCf != p.cfProxy || oldMt != p.mtprotoEnabled || oldPort != p.mtprotoPort
             if (full) Controller.reloadConfig() else Controller.reloadDesync()
+            if (hiddenChanged) Controller.evaluate()
             Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
             finish()
         })

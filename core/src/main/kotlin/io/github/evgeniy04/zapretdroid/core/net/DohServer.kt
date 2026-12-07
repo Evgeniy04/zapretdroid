@@ -38,6 +38,7 @@ class DohServer(
     ).apply { allowCoreThreadTimeOut(true) }
     /** Endpoint index -> time until which it is skipped after a failure. */
     private val badUntil = AtomicLongArray(maxOf(endpoints.size, 1))
+    private val fails = java.util.concurrent.atomic.AtomicIntegerArray(maxOf(endpoints.size, 1))
     @Volatile private var running = true
     @Volatile private var preferred = 0
     val viaDoh = AtomicLong()
@@ -67,7 +68,7 @@ class DohServer(
                             if (ans != null) socket.send(DatagramPacket(ans, ans.size, from))
                         } catch (_: Throwable) {}
                     }
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             }
         }, "doh-recv").apply { isDaemon = true; start() }
         return this
@@ -76,20 +77,26 @@ class DohServer(
     fun resolve(query: ByteArray): ByteArray? {
         val n = endpoints.size
         val now = System.nanoTime() / 1_000_000
-        // Endpoints that failed recently are skipped, so a network that blocks them costs one
-        // round of timeouts per COOLDOWN_MS instead of several seconds on every query.
+        // Endpoints that could not be reached recently are skipped, so a network that blocks
+        // them costs one round of timeouts per COOLDOWN_MS instead of seconds on every query.
         var order = (0 until n).map { (preferred + it) % n }.filter { badUntil.get(it) <= now }
         // Without a plain-DNS fallback there is nothing else to try: probe them anyway.
         if (order.isEmpty() && fallbackServers.isEmpty()) order = (0 until n).map { (preferred + it) % n }
         for (idx in order) {
-            val ans = doh(endpoints[idx], query)
-            if (ans != null) {
-                preferred = idx
+            val r = doh(endpoints[idx], query)
+            if (r.reached) {
+                // Also for an HTTP error: the server is there, it just did not like this query.
+                // (Otherwise one malformed query from any app would switch everybody to plain DNS.)
+                fails.set(idx, 0)
                 badUntil.set(idx, 0)
-                viaDoh.incrementAndGet()
-                return ans
+            } else if (fails.incrementAndGet(idx) >= FAILS_BEFORE_COOLDOWN) {
+                badUntil.set(idx, System.nanoTime() / 1_000_000 + COOLDOWN_MS)
             }
-            badUntil.set(idx, System.nanoTime() / 1_000_000 + COOLDOWN_MS)
+            if (r.answer != null) {
+                preferred = idx
+                viaDoh.incrementAndGet()
+                return r.answer
+            }
         }
         for (s in fallbackServers) {
             val ans = plain(s, query)
@@ -107,6 +114,11 @@ class DohServer(
         return null
     }
 
+    /** Forgets which endpoints were unreachable (call when the network changes). */
+    fun resetCooldown() {
+        for (i in 0 until badUntil.length()) { badUntil.set(i, 0); fails.set(i, 0) }
+    }
+
     /**
      * Resolves [host] to IPv4 addresses through this resolver (used for the app's own
      * connections, so that their names do not go to the network's DNS in clear text).
@@ -117,10 +129,13 @@ class DohServer(
         return parseA(ans)
     }
 
-    private fun doh(endpoint: String, query: ByteArray): ByteArray? {
-        var c: HttpsURLConnection? = null
+    /** [reached]: the server answered over HTTPS at all (whatever the status). */
+    private class DohResult(val answer: ByteArray?, val reached: Boolean)
+
+    private fun doh(endpoint: String, query: ByteArray): DohResult {
+        var reached = false
         return try {
-            c = URL(endpoint).openConnection() as HttpsURLConnection
+            val c = URL(endpoint).openConnection() as HttpsURLConnection
             c.connectTimeout = CONNECT_TIMEOUT_MS
             c.readTimeout = READ_TIMEOUT_MS
             c.requestMethod = "POST"
@@ -131,7 +146,12 @@ class DohServer(
             c.setRequestProperty("Accept", "application/dns-message")
             c.setFixedLengthStreamingMode(query.size)
             c.outputStream.use { it.write(query) }
-            if (c.responseCode != 200) return null
+            val code = c.responseCode
+            reached = true
+            if (code != 200) {
+                runCatching { c.errorStream?.close() }
+                return DohResult(null, true)
+            }
             val out = ByteArrayOutputStream()
             c.inputStream.use { i ->
                 val b = ByteArray(2048)
@@ -139,19 +159,18 @@ class DohServer(
                     val k = i.read(b)
                     if (k < 0) break
                     out.write(b, 0, k)
-                    if (out.size() > 65535) return null
+                    if (out.size() > 65535) return DohResult(null, true)
                 }
             }
             val ans = out.toByteArray()
-            if (ans.size < 12) return null
+            if (ans.size < 12) return DohResult(null, true)
             // keep the client's transaction id
             ans[0] = query[0]; ans[1] = query[1]
-            ans
+            DohResult(ans, true)
         } catch (e: Exception) {
-            null
-        } finally {
-            // no disconnect(): lets the platform keep the HTTPS connection alive between queries
+            DohResult(null, reached)
         }
+        // no disconnect(): lets the platform keep the HTTPS connection alive between queries
     }
 
     private fun plain(server: String, query: ByteArray): ByteArray? {
@@ -182,6 +201,7 @@ class DohServer(
         private const val CONNECT_TIMEOUT_MS = 2000
         private const val READ_TIMEOUT_MS = 3000
         private const val COOLDOWN_MS = 30_000L
+        private const val FAILS_BEFORE_COOLDOWN = 2
         /** Inside 198.18.0.0/15 (benchmarking range, never a real LAN or internet address). */
         const val VIRTUAL_DNS = "198.18.0.53"
         val DEFAULT_ENDPOINTS = listOf("https://8.8.8.8/dns-query", "https://8.8.4.4/dns-query", "https://1.1.1.1/dns-query")

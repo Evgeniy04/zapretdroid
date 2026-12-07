@@ -37,6 +37,11 @@ val byedpiEdits: Map<String, List<Pair<String, String>>> = mapOf(
     "extend.c" to listOf(
         "(dst->in.sin_port < dp->pf[0] || dst->in.sin_port > dp->pf[1])" to
             "(ntohs(dst->in.sin_port) < ntohs(dp->pf[0]) || ntohs(dst->in.sin_port) > ntohs(dp->pf[1]))",
+        // Once the --tcp-timeout was lifted for a connection (the server has answered), do not arm
+        // it again on the client's next send. Without this, protocols where the server speaks
+        // first (SMTP, IMAP, FTP, SSH) keep the short timeout for their whole lifetime.
+        "set_timeout(client->pair->fd, params.timeout)" to
+            "client->pair->to_count >= 0 && set_timeout(client->pair->fd, params.timeout)",
     ),
 )
 

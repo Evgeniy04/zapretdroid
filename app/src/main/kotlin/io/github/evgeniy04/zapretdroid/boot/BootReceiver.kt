@@ -15,6 +15,7 @@ class BootReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON", "com.htc.intent.action.QUICKBOOT_POWERON" -> {
                 if (Prefs(context).enabled) {
                     AppLog.i("boot", "автозапуск")
+                    if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) Controller.holdAfterBoot()
                     Controller.startGuard()
                 }
             }

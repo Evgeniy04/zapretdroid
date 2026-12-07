@@ -48,7 +48,8 @@ object ByedpiConfig {
         if (o.ipv4Only) a += "--no-ipv6"
         a += listOf("--debug", "0")
         // TCP timeout used by the "torst" trigger to detect blocking. ":1" lifts it as soon as the
-        // server has answered, so a short radio outage does not kill established connections.
+        // server has sent something, so a short radio outage does not kill established connections
+        // (together with the build-time edit that keeps byedpi from re-arming it, see UPDATING.md).
         a += listOf("--tcp-timeout", "5:1")
 
         var first = true

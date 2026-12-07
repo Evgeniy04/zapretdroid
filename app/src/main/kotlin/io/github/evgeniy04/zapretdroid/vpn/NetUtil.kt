@@ -25,6 +25,13 @@ object NetUtil {
         return cm.allNetworks.any { isForeignVpn(cm.getNetworkCapabilities(it), ourVpnUp) }
     }
 
+    /** True if this app's own traffic currently goes through another app's VPN. */
+    fun activeNetworkIsForeignVpn(ctx: Context): Boolean {
+        val cm = cm(ctx)
+        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return false
+        return isForeignVpn(caps, false)
+    }
+
     /** Whether the current underlying (non-VPN) network has global IPv6 connectivity. */
     @Suppress("DEPRECATION")
     fun hasGlobalIpv6(ctx: Context): Boolean {

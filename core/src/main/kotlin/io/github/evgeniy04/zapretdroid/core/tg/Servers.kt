@@ -50,8 +50,8 @@ abstract class LoopbackServer(private val name: String, port: Int) {
                             Log.d(name, "client error ${e.javaClass.simpleName}")
                         } finally { closeQuietly(s) }
                     }
-                } catch (e: Exception) {
-                    // pool is full or shutting down, or the socket is already dead
+                } catch (e: Throwable) {
+                    // pool is full or shutting down, the socket is already dead, or no thread could be created
                     closeQuietly(s)
                 }
             }

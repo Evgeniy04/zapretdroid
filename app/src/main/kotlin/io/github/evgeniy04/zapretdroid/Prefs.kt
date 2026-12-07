@@ -15,6 +15,11 @@ class Prefs(ctx: Context) {
     var enabled: Boolean get() = b("enabled", false); set(v) = put { putBoolean("enabled", v) }
     /** The system disconnected our VPN and no other VPN took over: wait for the user to resume. */
     var revokedHold: Boolean get() = b("revokedHold", false); set(v) = put { putBoolean("revokedHold", v) }
+    /**
+     * Pause only for a VPN that this app's own traffic goes through. A VPN that is merely present
+     * on the device (work profile, or one that excludes this app) is then ignored.
+     */
+    var ignoreHiddenVpn: Boolean get() = b("ignoreHiddenVpn", false); set(v) = put { putBoolean("ignoreHiddenVpn", v) }
     var firstRunDone: Boolean get() = b("firstRunDone", false); set(v) = put { putBoolean("firstRunDone", v) }
 
     /** "auto", a strategy id, or "custom". */

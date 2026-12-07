@@ -27,6 +27,7 @@ class ZapretVpnService : VpnService() {
     @Volatile private var engine: Engine? = null
     @Volatile private var hevRunning = false
     @Volatile private var destroyed = false
+    @Volatile private var revoked = false
     /** Bumped on every revoke/stop request, so a setup that is already running can notice and abort. */
     private val epoch = AtomicInteger(0)
 
@@ -83,8 +84,16 @@ class ZapretVpnService : VpnService() {
 
     private fun aborted(myEpoch: Int) = destroyed || epoch.get() != myEpoch
 
+    /** A start was cancelled half-way. Stop and revoke report on their own; a destroy does not. */
+    private fun abortSetup() {
+        teardown()
+        // Never after a revoke: onVpnStopped() makes the Controller re-evaluate at once, before it
+        // has heard about the revoke, and it would take the VPN slot back from the new VPN.
+        if (destroyed && !revoked) Controller.onVpnStopped()
+    }
+
     private fun setup(startId: Int, myEpoch: Int) {
-        if (aborted(myEpoch)) return
+        if (aborted(myEpoch)) { abortSetup(); return }
         val prefs = Prefs(this)
         val e = Engine(this)
         if (!e.start()) {
@@ -93,7 +102,7 @@ class ZapretVpnService : VpnService() {
             return
         }
         engine = e
-        if (aborted(myEpoch)) { teardown(); return }
+        if (aborted(myEpoch)) { abortSetup(); return }
         // IPv6 is always routed into the tunnel, otherwise it would silently bypass the
         // desync (and Telegram bridge) after switching to a network that has IPv6.
         val ipv6 = true
@@ -125,13 +134,16 @@ class ZapretVpnService : VpnService() {
         )
         val pfd = try { b.establish() } catch (ex: Exception) { null }
         if (pfd == null) {
-            teardown()
-            if (!aborted(myEpoch)) Controller.onVpnFailed("Android не разрешил создать VPN (нет согласия?)")
+            // Not "prepared" any more: another VPN app claimed the slot after our check.
+            val wasAborted = aborted(myEpoch)
+            abortSetup()
+            if (!wasAborted) Controller.onEstablishRefused()
             stopSelf(startId)
             return
         }
         tun = pfd
-        if (aborted(myEpoch)) { teardown(); return }
+        holdsTun = true
+        if (aborted(myEpoch)) { abortSetup(); return }
         val cfg = File(filesDir, "hev.yml")
         cfg.writeText(hevConfig(e.socksPort, ipv6))
         val ok = try { TProxy.TProxyStartService(cfg.absolutePath, pfd.fd) } catch (t: Throwable) {
@@ -145,7 +157,7 @@ class ZapretVpnService : VpnService() {
             return
         }
         hevRunning = true
-        if (aborted(myEpoch)) { teardown(); return }
+        if (aborted(myEpoch)) { abortSetup(); return }
         tunnelUp = true
         AppLog.i("vpn", "туннель поднят")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching { isLockdownEnabled }.getOrDefault(false)) {
@@ -198,12 +210,14 @@ class ZapretVpnService : VpnService() {
         }
         tun?.let { runCatching { it.close() } }
         tun = null
+        holdsTun = false
         engine?.stop()
         engine = null
         return wasUp
     }
 
     override fun onRevoke() {
+        revoked = true
         epoch.incrementAndGet()
         // Notify after the teardown and from the worker, so that a start that was just being
         // reported cannot overtake the revoke on the main thread.
@@ -219,7 +233,7 @@ class ZapretVpnService : VpnService() {
         epoch.incrementAndGet()
         submit {
             // Normally everything is already down here; if not, the Controller must learn about it.
-            if (teardown()) Controller.onVpnStopped()
+            if (teardown() && !revoked) Controller.onVpnStopped()
         }
         super.onDestroy()
     }
@@ -241,6 +255,10 @@ class ZapretVpnService : VpnService() {
 
         /** True while the tun + hev-socks5-tunnel pair is believed to be up. */
         @Volatile var tunnelUp = false
+            private set
+
+        /** True from establish() until the tun is closed, whatever the Controller believes. */
+        @Volatile var holdsTun = false
             private set
 
         /** Watchdog helper: false if the native tunnel thread has died behind our back. */

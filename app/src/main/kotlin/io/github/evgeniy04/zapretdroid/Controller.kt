@@ -24,10 +24,13 @@ object Controller {
     enum class State { OFF, STARTING, RUNNING, PAUSED_OTHER_VPN, REVOKED, NEED_CONSENT, ERROR }
 
     private const val MSG_PAUSED = "Обход продолжит работу, когда другой VPN отключится"
+    private const val MSG_PAUSED_HIDDEN = "На устройстве работает VPN, который этому приложению не виден. Обход включится, " +
+        "когда он отключится. Если это VPN рабочего профиля — включите в настройках «Не ждать VPN, который не касается этого приложения»"
+    private const val BOOT_HOLD_MS = 20_000L
     private const val MSG_REVOKED = "VPN был отключён системой. Нажмите «Возобновить», чтобы включить обход снова"
     private const val POLL_MS = 5_000L
     private const val REVOKE_GRACE_MS = 20_000L
-    private const val RESUME_DEBOUNCE_MS = 2_000L
+    private const val RESUME_DEBOUNCE_MS = 10_000L
 
     lateinit var app: Context
         private set
@@ -48,6 +51,8 @@ object Controller {
     /** elapsedRealtime of the first look that found no other VPN while paused; 0 = none yet, 1 = skip the debounce. */
     private var clearSince = 0L
     private var takeOverOnce = false
+    /** Do not start before this moment (elapsedRealtime) unless the user asks: another VPN may be coming up. */
+    private var holdUntil = 0L
     private var errorRetries = 0
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
@@ -71,16 +76,33 @@ object Controller {
 
     private fun ui(f: () -> Unit) { if (Looper.myLooper() == Looper.getMainLooper()) f() else main.post(f) }
 
+    const val VPN_NONE = 0
+    /** Another app's VPN carries this app's traffic. */
+    const val VPN_VISIBLE = 1
+    /** A VPN exists on the device, but not for this app: it excludes us or runs in another profile. */
+    const val VPN_HIDDEN = 2
+
     /**
-     * Fresh look at the system: is another app's VPN up right now? Meaningful only while our own
-     * tunnel is down. Covers VPNs that exclude this app (invisible to ConnectivityManager) by
-     * looking for a tun interface.
+     * Fresh look at the system: is another app's VPN up right now? Covers VPNs that are invisible
+     * to ConnectivityManager for this app by looking for a tun interface.
      *
      * Must be consulted before every VpnService.prepare(): for an app that already has the user's
      * consent, prepare() silently disconnects whatever VPN is currently active.
      */
-    fun foreignVpnNow(): Boolean =
-        NetUtil.foreignVpnActive(app, false) || NetUtil.vpnInterfacePresent()
+    fun foreignVpnKind(): Int {
+        // The tun we would see is our own (a start or stop is in flight).
+        if (ZapretVpnService.holdsTun) return VPN_NONE
+        if (NetUtil.activeNetworkIsForeignVpn(app)) return VPN_VISIBLE
+        if (prefs.ignoreHiddenVpn) return VPN_NONE
+        return if (NetUtil.foreignVpnActive(app, false) || NetUtil.vpnInterfacePresent()) VPN_HIDDEN else VPN_NONE
+    }
+
+    fun foreignVpnNow(): Boolean = foreignVpnKind() != VPN_NONE
+
+    /** Called at boot: other VPN apps start at the same time, give them a moment to show up. */
+    fun holdAfterBoot() = ui {
+        holdUntil = SystemClock.elapsedRealtime() + BOOT_HOLD_MS
+    }
 
     // ---- user actions ----
 
@@ -90,6 +112,7 @@ object Controller {
         prefs.revokedHold = false
         revokedAt = 0
         clearSince = 1 // an explicit user action needs no debounce
+        holdUntil = 0
         takeOverOnce = takeOver
         errorRetries = 0
         if (state == State.REVOKED || state == State.ERROR) setState(State.OFF)
@@ -126,7 +149,7 @@ object Controller {
     }
 
     private val pollRunnable: Runnable = Runnable {
-        if (prefs.enabled && !vpnUp && (state == State.PAUSED_OTHER_VPN || state == State.REVOKED)) evaluate()
+        if (prefs.enabled && !vpnUp && state != State.STARTING) evaluate()
     }
 
     /** Decides what to do now. */
@@ -135,19 +158,33 @@ object Controller {
         if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
         if (vpnUp) { if (state != State.RUNNING) setState(State.RUNNING); return@ui }
         if (state == State.STARTING) return@ui
+        if (ZapretVpnService.holdsTun) {
+            // Our own service is still starting or stopping a tunnel; look again when it settled.
+            poll(1_000)
+            return@ui
+        }
         if (!takeOverOnce) {
-            if (foreignVpnNow()) {
+            val now = SystemClock.elapsedRealtime()
+            val kind = foreignVpnKind()
+            if (kind != VPN_NONE) {
                 // Another VPN is up: this also explains a preceding revoke.
                 clearSince = 0
                 revokedAt = 0
+                holdUntil = 0
                 if (prefs.revokedHold) prefs.revokedHold = false
-                setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
+                setState(State.PAUSED_OTHER_VPN, if (kind == VPN_HIDDEN) MSG_PAUSED_HIDDEN else MSG_PAUSED)
                 poll(POLL_MS)
+                return@ui
+            }
+            if (clearSince == 0L) clearSince = now
+            if (now < holdUntil) {
+                // Another VPN app may be about to connect (boot, or it just claimed the VPN slot).
+                poll(minOf(holdUntil - now, 2_000L))
                 return@ui
             }
             if (revokedAt != 0L) {
                 // Just revoked and no other VPN visible yet: its handover may still be in progress.
-                if (SystemClock.elapsedRealtime() - revokedAt < REVOKE_GRACE_MS) {
+                if (now - revokedAt < REVOKE_GRACE_MS) {
                     setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
                     poll(2_000)
                     return@ui
@@ -164,19 +201,19 @@ object Controller {
                 return@ui
             }
             if (state == State.PAUSED_OTHER_VPN) {
-                // Resume only when no other VPN has been seen for a couple of seconds: VPN apps
-                // drop their tun for a moment while reconnecting.
-                val now = SystemClock.elapsedRealtime()
-                if (clearSince == 0L) clearSince = now
+                // Resume only when no other VPN has been seen for a while: a VPN app that is
+                // reconnecting or switching servers has no tun for a moment, and starting in that
+                // gap would take the VPN slot away from it.
                 val waited = now - clearSince
                 if (waited < RESUME_DEBOUNCE_MS) {
-                    poll(RESUME_DEBOUNCE_MS - waited)
+                    poll(minOf(RESUME_DEBOUNCE_MS - waited, 2_000L))
                     return@ui
                 }
                 AppLog.i("ctl", "другой VPN отключён — возобновление")
             }
         }
         clearSince = 0
+        holdUntil = 0
         // Safe: either no other VPN is up, or the user explicitly asked to replace it.
         if (VpnService.prepare(app) != null) {
             takeOverOnce = false
@@ -262,6 +299,22 @@ object Controller {
         revokedAt = SystemClock.elapsedRealtime()
         clearSince = 0
         AppLog.i("ctl", "VPN отозван системой (вероятно, включён другой VPN)")
+        setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
+        poll(2_000)
+    }
+
+    /**
+     * establish() returned null although prepare() had passed: another VPN app claimed the slot in
+     * between. Step back and give it time to appear instead of retrying right away.
+     */
+    fun onEstablishRefused() = ui {
+        vpnUp = false
+        engine = null
+        main.removeCallbacks(startTimeout)
+        if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
+        AppLog.i("ctl", "Android не дал создать VPN — вероятно, подключается другой VPN")
+        holdUntil = SystemClock.elapsedRealtime() + REVOKE_GRACE_MS
+        clearSince = 0
         setState(State.PAUSED_OTHER_VPN, MSG_PAUSED)
         poll(2_000)
     }

@@ -132,6 +132,7 @@ class Engine(private val ctx: Context) {
     }
 
     fun onNetworkChanged() {
+        doh?.resetCooldown()
         bridge?.let { it.pool.reset(); it.pool.warmup() }
         val v6 = computeV6()
         if (v6 != v6Usable) {
@@ -146,7 +147,9 @@ class Engine(private val ctx: Context) {
     @Synchronized
     fun stop() {
         byedpi?.stop(); byedpi = null
-        io.github.evgeniy04.zapretdroid.core.net.Net.resolver = null
+        // Fail closed: a bridge thread that is still winding down must not fall back to the
+        // system resolver for the fallback domain names.
+        if (doh != null) io.github.evgeniy04.zapretdroid.core.net.Net.resolver = { null }
         doh?.stop(); doh = null
         tgSocks?.stop(); tgSocks = null
         mtproto?.stop(); mtproto = null

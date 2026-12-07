@@ -227,8 +227,10 @@ class TgBridge(@Volatile var config: TgConfig) {
             val buf = ByteArray(64 * 1024)
             try {
                 while (true) {
-                    val n = cin.read(buf)
-                    if (n < 0) break
+                    // A reset from the client is the client's doing, not a dead upstream. (If the
+                    // upstream side closed the client socket, it has already recorded that.)
+                    val n = try { cin.read(buf) } catch (e: Exception) { -1 }
+                    if (n < 0) { clientDone.set(true); break }
                     bytesUp.addAndGet(n.toLong())
                     val plain = buf.copyOf(n)
                     hs.clientDec.apply(plain)
