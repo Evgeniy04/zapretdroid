@@ -31,6 +31,10 @@ class Prefs(ctx: Context) {
     var allHosts: Boolean get() = b("allHosts", false); set(v) = put { putBoolean("allHosts", v) }
 
     var dnsServers: String get() = s("dns", "8.8.8.8, 8.8.4.4"); set(v) = put { putString("dns", v) }
+    var dohEnabled: Boolean get() = b("doh", true); set(v) = put { putBoolean("doh", v) }
+    var dohEndpoints: String
+        get() = s("dohUrls", io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS.joinToString(", "))
+        set(v) = put { putString("dohUrls", v) }
     /** "auto" or "off". */
     var ipv6Mode: String get() = s("ipv6", "auto"); set(v) = put { putString("ipv6", v) }
 

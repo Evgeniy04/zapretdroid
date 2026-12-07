@@ -44,6 +44,16 @@ object NetUtil {
         return false
     }
 
+    private val vpnIfName = Regex("^(tun|wg|ipsec)\\d+$")
+
+    /** True if some VPN-like interface (tunN/wgN/ipsecN) is up. Call only while our own tunnel is down. */
+    fun vpnInterfacePresent(): Boolean = try {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { ni ->
+            vpnIfName.matches(ni.name.lowercase()) &&
+                runCatching { ni.isUp }.getOrDefault(false)
+        }
+    } catch (e: Exception) { false }
+
     /** Coarse key of the current network kind, used to rate-limit automatic re-tests. */
     fun networkKey(ctx: Context): String {
         val cm = cm(ctx)

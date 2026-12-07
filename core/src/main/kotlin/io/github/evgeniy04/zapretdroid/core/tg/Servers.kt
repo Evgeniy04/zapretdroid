@@ -25,12 +25,19 @@ abstract class LoopbackServer(private val name: String, port: Int) {
     }
     @Volatile private var running = true
 
+    /** Optional check of the connecting peer (e.g. "is it our own process?"). */
+    @Volatile var acceptFilter: ((Socket) -> Boolean)? = null
+
     fun start(): LoopbackServer {
         Thread({
             while (running) {
                 val s = try { server.accept() } catch (e: Exception) {
                     if (running) Log.w(name, "accept failed")
                     break
+                }
+                if (acceptFilter?.let { f -> runCatching { f(s) }.getOrDefault(true) } == false) {
+                    closeQuietly(s)
+                    continue
                 }
                 s.tcpNoDelay = true
                 exec.execute {

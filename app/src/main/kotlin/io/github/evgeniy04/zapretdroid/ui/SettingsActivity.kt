@@ -55,7 +55,12 @@ class SettingsActivity : Activity() {
         // ---- network ----
         val net = Ui.card(this)
         net.addView(Ui.title(this, "Сеть", 17f))
-        net.addView(Ui.text(this, "DNS-серверы внутри туннеля (через запятую):", 13f))
+        val doh = Ui.check(this, "Шифровать DNS (DNS-over-HTTPS)", p.dohEnabled)
+        net.addView(doh)
+        net.addView(Ui.text(this, "Серверы DoH (https://IP/путь, через запятую):", 13f))
+        val dohUrls = Ui.edit(this, p.dohEndpoints, "https://8.8.8.8/dns-query")
+        net.addView(dohUrls)
+        net.addView(Ui.text(this, "Обычные DNS-серверы (запасные, если DoH недоступен или выключен):", 13f))
         val dns = Ui.edit(this, p.dnsServers, "8.8.8.8, 8.8.4.4")
         net.addView(dns)
         val v6 = Ui.check(this, "Разрешить IPv6 (если сеть его поддерживает)", p.ipv6Mode == "auto")
@@ -93,7 +98,7 @@ class SettingsActivity : Activity() {
             if (port == null || port !in 1024..65535) {
                 Toast.makeText(this, "Порт должен быть 1024–65535", Toast.LENGTH_SHORT).show(); return@button
             }
-            val oldDns = p.dnsServers; val oldV6 = p.ipv6Mode; val oldTg = p.tgEnabled; val oldDc = p.tgDcRedirects
+            val oldDns = p.dnsServers + p.dohEnabled + p.dohEndpoints; val oldV6 = p.ipv6Mode; val oldTg = p.tgEnabled; val oldDc = p.tgDcRedirects
             val oldCf = p.cfProxy; val oldMt = p.mtprotoEnabled; val oldPort = p.mtprotoPort
             p.strategyMode = modes[spinner.selectedItemPosition]
             p.customArgs = custom.text.toString().trim()
@@ -105,13 +110,15 @@ class SettingsActivity : Activity() {
             p.userExclude = userExcl.text.toString()
             p.autoUpdateLists = autoUpd.isChecked
             p.dnsServers = dns.text.toString().trim()
+            p.dohEnabled = doh.isChecked
+            p.dohEndpoints = dohUrls.text.toString().trim()
             p.ipv6Mode = if (v6.isChecked) "auto" else "off"
             p.tgEnabled = tgOn.isChecked
             p.tgDcRedirects = dcText
             p.cfProxy = cf.isChecked
             p.mtprotoEnabled = mt.isChecked
             p.mtprotoPort = port
-            val full = oldDns != p.dnsServers || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
+            val full = oldDns != p.dnsServers + p.dohEnabled + p.dohEndpoints || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
                 oldCf != p.cfProxy || oldMt != p.mtprotoEnabled || oldPort != p.mtprotoPort
             if (full) Controller.reloadConfig() else Controller.reloadDesync()
             Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()

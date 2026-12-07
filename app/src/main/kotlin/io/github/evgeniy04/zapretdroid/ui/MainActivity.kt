@@ -153,6 +153,7 @@ class MainActivity : Activity() {
         statusTitle.setTextColor(color)
         val details = ArrayList<String>()
         if (Controller.detail.isNotEmpty()) details += Controller.detail
+        if (st == State.RUNNING && Controller.warning.isNotEmpty()) details += "⚠ " + Controller.warning
         if (st == State.RUNNING) {
             runCatching { TProxy.TProxyGetStats() }.getOrNull()?.takeIf { it.size >= 4 }?.let {
                 details += "Через туннель: ↑ ${human(it[1])} ↓ ${human(it[3])}"

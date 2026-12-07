@@ -24,6 +24,22 @@ class Engine(private val ctx: Context) {
     var byedpi: ByedpiProcess? = null; private set
     val socksPort: Int get() = byedpi?.port ?: 0
     @Volatile private var v6Usable = false
+    var doh: io.github.evgeniy04.zapretdroid.core.net.DohServer? = null; private set
+
+    /** Only our own process (byedpi is our child, same UID) may use the Telegram SOCKS port. */
+    private val ownUidOnly: (java.net.Socket) -> Boolean = { s ->
+        if (android.os.Build.VERSION.SDK_INT < 29) true else {
+            val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)!!
+            val uid = try {
+                cm.getConnectionOwnerUid(
+                    android.system.OsConstants.IPPROTO_TCP,
+                    s.remoteSocketAddress as java.net.InetSocketAddress,
+                    s.localSocketAddress as java.net.InetSocketAddress,
+                )
+            } catch (e: Exception) { android.os.Process.INVALID_UID }
+            uid == android.os.Process.INVALID_UID || uid == android.os.Process.myUid()
+        }
+    }
 
     private fun computeV6() = prefs.ipv6Mode == "auto" && io.github.evgeniy04.zapretdroid.vpn.NetUtil.hasGlobalIpv6(ctx)
 
@@ -44,7 +60,7 @@ class Engine(private val ctx: Context) {
             val b = TgBridge(tgConfig())
             bridge = b
             if (prefs.tgEnabled) {
-                tgSocks = runCatching { TgSocksServer(b).also { it.start() } }
+                tgSocks = runCatching { TgSocksServer(b).also { it.acceptFilter = ownUidOnly; it.start() } }
                     .onFailure { AppLog.e("engine", "не удалось запустить мост Telegram") }.getOrNull()
             }
             if (prefs.mtprotoEnabled) {
@@ -55,8 +71,21 @@ class Engine(private val ctx: Context) {
             b.pool.warmup()
         }
 
+        if (prefs.dohEnabled) {
+            val eps = io.github.evgeniy04.zapretdroid.core.net.DohServer.parseEndpoints(prefs.dohEndpoints)
+                .ifEmpty { io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS }
+            val fallback = prefs.dnsServers.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            doh = runCatching { io.github.evgeniy04.zapretdroid.core.net.DohServer(eps, fallback).start() }
+                .onFailure { AppLog.e("engine", "не удалось запустить DoH") }.getOrNull()
+        }
+        val dohPort = doh?.port
         val port = ByedpiProcess.freePort()
-        val p = ByedpiProcess(ctx, port, { buildArgs(port) })
+        val p = ByedpiProcess(ctx, port, { buildArgs(port) }, env = {
+            if (dohPort != null) mapOf(
+                "ZD_DNS_FROM" to io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS,
+                "ZD_DNS_TO_PORT" to dohPort.toString(),
+            ) else emptyMap()
+        })
         byedpi = p
         if (!p.start()) {
             AppLog.e("engine", "byedpi не запустился")
@@ -107,6 +136,7 @@ class Engine(private val ctx: Context) {
     @Synchronized
     fun stop() {
         byedpi?.stop(); byedpi = null
+        doh?.stop(); doh = null
         tgSocks?.stop(); tgSocks = null
         mtproto?.stop(); mtproto = null
         bridge?.shutdown(); bridge = null

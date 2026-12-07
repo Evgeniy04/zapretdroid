@@ -57,3 +57,7 @@
 
 `third_party/byedpi` и `third_party/hev-socks5-tunnel` — git submodules. Обновление:
 `git -C third_party/byedpi fetch && git -C third_party/byedpi checkout <commit>`, затем commit.
+
+`app/src/main/byedpi/proxy.c` — наша копия `proxy.c` из byedpi с тремя вставками (помечены
+`zapretdroid`): перенаправление DNS на встроенный DoH-резолвер. При обновлении byedpi скопируйте
+новый `proxy.c` и перенесите эти вставки.

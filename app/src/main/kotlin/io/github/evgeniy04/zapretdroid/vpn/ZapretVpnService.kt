@@ -73,7 +73,11 @@ class ZapretVpnService : VpnService() {
             b.addRoute("::", 0)
         }
         var dnsAdded = 0
-        for (d in prefs.dnsServers.split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }) {
+        if (e.doh != null) {
+            // Virtual address inside the tunnel; byedpi hands these queries to the in-app DoH resolver.
+            b.addDnsServer(io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS)
+            dnsAdded++
+        } else for (d in prefs.dnsServers.split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }) {
             val lit = Cidr.parseLiteral(d) ?: continue
             if (lit.size == 16 && !ipv6) continue
             runCatching { b.addDnsServer(d); dnsAdded++ }
@@ -107,6 +111,10 @@ class ZapretVpnService : VpnService() {
         }
         hevRunning = true
         AppLog.i("vpn", "туннель поднят")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching { isLockdownEnabled }.getOrDefault(false)) {
+            Controller.warning = "В настройках Android включено «Блокировать соединения без VPN» — обход не сможет работать. Отключите эту опцию."
+            AppLog.e("vpn", "включена блокировка соединений без VPN — отключите её в настройках VPN")
+        } else Controller.warning = ""
         Controller.onVpnStarted(e)
     }
 

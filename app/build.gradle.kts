@@ -19,6 +19,7 @@ val byedpiAbis = mapOf(
 )
 val byedpiApi = 26
 val byedpiSrcDir = rootProject.file("third_party/byedpi")
+val byedpiPatchedProxy = file("src/main/byedpi/proxy.c")
 val byedpiOutDir = layout.buildDirectory.dir("generated/byedpi/jniLibs")
 
 android {
@@ -129,6 +130,7 @@ val buildByedpi by tasks.registering {
     description = "Cross-compiles byedpi for every ABI with the NDK clang."
     val sources = listOf("packets.c", "main.c", "conev.c", "proxy.c", "desync.c", "mpool.c", "extend.c")
     inputs.files(sources.map { File(byedpiSrcDir, it) })
+    inputs.file(byedpiPatchedProxy)
     inputs.files(byedpiSrcDir.listFiles { f -> f.name.endsWith(".h") }?.toList() ?: emptyList<File>())
     outputs.dir(byedpiOutDir)
     doLast {
@@ -156,7 +158,8 @@ val buildByedpi by tasks.registering {
                 "-s",
                 "-o", out.absolutePath,
             )
-            cmd += sources.map { File(byedpiSrcDir, it).absolutePath }
+            // proxy.c is our patched copy (DNS redirect to the in-app DoH resolver).
+            cmd += sources.map { if (it == "proxy.c") byedpiPatchedProxy.absolutePath else File(byedpiSrcDir, it).absolutePath }
             val log = ByteArrayOutputStream()
             val result = project.exec {
                 commandLine(cmd)

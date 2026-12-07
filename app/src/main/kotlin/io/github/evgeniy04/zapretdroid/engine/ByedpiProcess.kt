@@ -19,6 +19,7 @@ class ByedpiProcess(
     private val argsProvider: () -> List<String>,
     private val autoRestart: Boolean = true,
     private val tag: String = "byedpi",
+    private val env: () -> Map<String, String> = { emptyMap() },
 ) {
     @Volatile private var proc: Process? = null
     @Volatile private var stopping = false
@@ -44,7 +45,8 @@ class ByedpiProcess(
         }
         val cmd = listOf(exe.absolutePath) + argsProvider()
         val p = try {
-            ProcessBuilder(cmd).directory(ctx.filesDir).redirectErrorStream(true).start()
+            ProcessBuilder(cmd).directory(ctx.filesDir).redirectErrorStream(true)
+                .also { it.environment().putAll(env()) }.start()
         } catch (e: Exception) {
             AppLog.e(tag, "не удалось запустить byedpi: ${e.javaClass.simpleName}")
             return false

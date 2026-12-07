@@ -9,6 +9,7 @@ import android.service.quicksettings.TileService
 import android.content.ComponentName
 import io.github.evgeniy04.zapretdroid.engine.Engine
 import io.github.evgeniy04.zapretdroid.vpn.GuardService
+import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 import io.github.evgeniy04.zapretdroid.vpn.ZapretTileService
 import io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService
 import java.util.concurrent.CopyOnWriteArraySet
@@ -31,6 +32,7 @@ object Controller {
     @Volatile var vpnUp = false; private set
     @Volatile var engine: Engine? = null; private set
     @Volatile var foreignVpn = false; private set
+    @Volatile var warning = ""
 
     private var revokedAt = 0L
     private var foreignSeenSinceRevoke = false
@@ -74,6 +76,7 @@ object Controller {
         takeOverOnce = false
         main.removeCallbacks(resumeRunnable)
         main.removeCallbacks(retryRunnable)
+        main.removeCallbacks(hiddenPoll)
         stopVpn()
         setState(State.OFF, reason)
         runCatching { app.stopService(Intent(app, GuardService::class.java)) }
@@ -93,8 +96,15 @@ object Controller {
         if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
         if (vpnUp) { if (state != State.RUNNING) setState(State.RUNNING); return@ui }
         if (state == State.STARTING) return@ui
-        if (foreignVpn && !takeOverOnce) {
+        // A VPN that excludes this app from its tunnel is invisible to ConnectivityManager,
+        // but its tun interface is still listed.
+        val hidden = !foreignVpn && NetUtil.vpnInterfacePresent()
+        if ((foreignVpn || hidden) && !takeOverOnce) {
             setState(State.PAUSED_OTHER_VPN, "Обход продолжит работу, когда другой VPN отключится")
+            if (hidden) {
+                main.removeCallbacks(hiddenPoll)
+                main.postDelayed(hiddenPoll, 5000)
+            }
             return@ui
         }
         if (VpnService.prepare(app) != null) {
@@ -110,6 +120,10 @@ object Controller {
         } catch (e: Exception) {
             onVpnFailed("Android не дал запустить сервис (${e.javaClass.simpleName})")
         }
+    }
+
+    private val hiddenPoll: Runnable = Runnable {
+        if (prefs.enabled && !vpnUp && state == State.PAUSED_OTHER_VPN) evaluate()
     }
 
     private fun stopVpn() {
@@ -177,7 +191,8 @@ object Controller {
         setState(State.PAUSED_OTHER_VPN, "Обход продолжит работу, когда другой VPN отключится")
         main.postDelayed({
             if (revokedAt == at && prefs.enabled && !vpnUp && !foreignVpn && !foreignSeenSinceRevoke) {
-                disable("VPN отключён в системных настройках")
+                if (NetUtil.vpnInterfacePresent()) evaluate() // hidden foreign VPN: wait for it to go away
+                else disable("VPN отключён в системных настройках")
             }
         }, 15_000)
     }
