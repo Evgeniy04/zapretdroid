@@ -23,6 +23,9 @@ class Engine(private val ctx: Context) {
     var mtproto: MtProtoProxyServer? = null; private set
     var byedpi: ByedpiProcess? = null; private set
     val socksPort: Int get() = byedpi?.port ?: 0
+    @Volatile private var v6Usable = false
+
+    private fun computeV6() = prefs.ipv6Mode == "auto" && io.github.evgeniy04.zapretdroid.vpn.NetUtil.hasGlobalIpv6(ctx)
 
     fun tgConfig(): TgConfig {
         val dc = TgConfig.parseDcRedirects(prefs.tgDcRedirects)
@@ -34,6 +37,7 @@ class Engine(private val ctx: Context) {
         stop()
         if (!StrategyTester.isRunning) ByedpiProcess.killStale()
         files.prepare(prefs)
+        v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
 
         if (prefs.tgEnabled || prefs.mtprotoEnabled) {
@@ -77,6 +81,7 @@ class Engine(private val ctx: Context) {
             stunFakeFile = files.stun.absolutePath.takeIf { files.stun.exists() },
             customTcpArgs = EngineFiles.customArgs(prefs),
             allHosts = prefs.allHosts,
+            ipv4Only = !v6Usable,
         )
     )
 
@@ -89,6 +94,14 @@ class Engine(private val ctx: Context) {
 
     fun onNetworkChanged() {
         bridge?.let { it.pool.reset(); it.pool.warmup() }
+        val v6 = computeV6()
+        if (v6 != v6Usable) {
+            Thread({
+                synchronized(this) {
+                    if (byedpi != null && v6 != v6Usable) { v6Usable = v6; byedpi?.restart() }
+                }
+            }, "v6-switch").apply { isDaemon = true; start() }
+        }
     }
 
     @Synchronized

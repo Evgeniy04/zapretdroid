@@ -35,6 +35,24 @@ class TgBridge(@Volatile var config: TgConfig) {
     val bytesUp = AtomicLong()
     val bytesDown = AtomicLong()
 
+    // Safety net: if bridged sessions to a DC keep dying without a single byte from
+    // Telegram, stop bridging that DC for a while and let the client talk to it directly.
+    private val deadSessions = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+    private val bypassUntil = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+
+    private fun bypassed(dc: Int) = (bypassUntil[dc] ?: 0L) > System.currentTimeMillis()
+
+    private fun sessionResult(dc: Int, gotData: Boolean) {
+        if (gotData) { deadSessions.remove(dc); return }
+        val n = (deadSessions[dc] ?: 0) + 1
+        deadSessions[dc] = n
+        if (n >= DEAD_LIMIT) {
+            deadSessions.remove(dc)
+            bypassUntil[dc] = System.currentTimeMillis() + BYPASS_MS
+            Log.w(TAG, "DC$dc: мост не отвечает, 10 минут прямое соединение")
+        }
+    }
+
     fun updateConfig(c: TgConfig) {
         config = c
         pool.config = c
@@ -130,6 +148,9 @@ class TgBridge(@Volatile var config: TgConfig) {
         val relay = Obfs.generateRelayInit(hs.protoTag, if (media) -base else base)
         val tag = "DC$dc${if (media) "m" else ""}"
 
+        if (rawForPassthrough != null && bypassed(dc)) {
+            return passthrough(client, cin, cout, dstIp, dstPort, rawForPassthrough)
+        }
         var ws = pool.get(dc, media, test)
             ?: if (config.dcRedirects.containsKey(dc)) pool.connectNow(dc, media, test) else null
         var via = "ws"
@@ -151,6 +172,7 @@ class TgBridge(@Volatile var config: TgConfig) {
         client.soTimeout = 0
         val splitter = MsgSplitter(hs.protoTag)
         val wsConn = ws
+        val gotData = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
             wsConn.send(relay.init)
             if (plainPending.isNotEmpty()) {
@@ -162,6 +184,7 @@ class TgBridge(@Volatile var config: TgConfig) {
                 try {
                     while (true) {
                         val data = wsConn.recv() ?: break
+                        gotData.set(true)
                         bytesDown.addAndGet(data.size.toLong())
                         relay.tgDec.apply(data)
                         hs.clientEnc.apply(data)
@@ -197,6 +220,7 @@ class TgBridge(@Volatile var config: TgConfig) {
             }
         } finally {
             wsConn.close()
+            sessionResult(dc, gotData.get())
         }
     }
 
@@ -264,5 +288,9 @@ class TgBridge(@Volatile var config: TgConfig) {
 
     fun shutdown() = pool.shutdown()
 
-    companion object { private const val TAG = "TgBridge" }
+    companion object {
+        private const val TAG = "TgBridge"
+        private const val DEAD_LIMIT = 4
+        private const val BYPASS_MS = 10 * 60_000L
+    }
 }

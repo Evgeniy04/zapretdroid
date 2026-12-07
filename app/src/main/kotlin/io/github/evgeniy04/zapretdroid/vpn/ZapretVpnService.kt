@@ -60,7 +60,9 @@ class ZapretVpnService : VpnService() {
             return
         }
         engine = e
-        val ipv6 = prefs.ipv6Mode == "auto" && NetUtil.hasGlobalIpv6(this)
+        // IPv6 is always routed into the tunnel, otherwise it would silently bypass the
+        // desync (and Telegram bridge) after switching to a network that has IPv6.
+        val ipv6 = true
         val b = Builder()
             .setSession("ZapretDroid")
             .setMtu(MTU)
@@ -104,7 +106,7 @@ class ZapretVpnService : VpnService() {
             return
         }
         hevRunning = true
-        AppLog.i("vpn", "туннель поднят${if (ipv6) " (IPv4+IPv6)" else " (IPv4)"}")
+        AppLog.i("vpn", "туннель поднят")
         Controller.onVpnStarted(e)
     }
 

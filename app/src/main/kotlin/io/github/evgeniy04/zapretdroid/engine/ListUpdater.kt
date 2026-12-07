@@ -15,6 +15,7 @@ import javax.net.ssl.HttpsURLConnection
  * (the same sources zapret-discord-youtube / tg-ws-proxy update from). No other servers.
  */
 object ListUpdater {
+    private const val MAX_BYTES = 2_000_000
     const val INTERVAL_MS = 7L * 24 * 3600 * 1000
 
     fun isDue(prefs: Prefs) = prefs.autoUpdateLists && System.currentTimeMillis() - prefs.lastListUpdate > INTERVAL_MS
@@ -58,8 +59,17 @@ object ListUpdater {
             c.useCaches = false
             c.setRequestProperty("User-Agent", "Mozilla/5.0")
             if (c.responseCode != HttpURLConnection.HTTP_OK) return null
-            val bytes = c.inputStream.use { it.readBytes() }
-            if (bytes.size > 2_000_000) null else String(bytes, Charsets.UTF_8)
+            val out = java.io.ByteArrayOutputStream()
+            c.inputStream.use { i ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = i.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    if (out.size() > MAX_BYTES) return null
+                }
+            }
+            String(out.toByteArray(), Charsets.UTF_8)
         } catch (e: Exception) {
             null
         } finally {

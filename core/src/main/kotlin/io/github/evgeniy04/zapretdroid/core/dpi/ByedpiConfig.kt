@@ -30,6 +30,8 @@ data class ByedpiOptions(
     /** Desync everything (not only listed hosts), like zapret's "IPSet Filter: any". */
     val allHosts: Boolean = false,
     val maxConn: Int = 1024,
+    /** Refuse IPv6 destinations (apps then fall back to IPv4 inside the tunnel). */
+    val ipv4Only: Boolean = false,
 )
 
 object ByedpiConfig {
@@ -38,6 +40,7 @@ object ByedpiConfig {
         a += listOf("--ip", "127.0.0.1", "--port", o.listenPort.toString())
         a += listOf("--max-conn", o.maxConn.toString())
         a += listOf("--buf-size", "16384")
+        if (o.ipv4Only) a += listOf("--conn-ip", "0.0.0.0")
         a += listOf("--debug", "0")
         // TCP timeout used by the "torst" trigger to detect blocking.
         a += listOf("--tcp-timeout", "5")
@@ -55,7 +58,9 @@ object ByedpiConfig {
         }
         if (o.excludeFile != null) {
             group()
-            a += listOf("--hosts", o.excludeFile)
+            // TCP-only on purpose: byedpi picks the first group whose L3/L4 filter matches for UDP
+            // (hosts are not checked there), so a protocol-less group would swallow all UDP.
+            a += listOf("--proto", "tls,http", "--hosts", o.excludeFile)
         }
         if (o.quicFake) {
             group()

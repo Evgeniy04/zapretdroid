@@ -118,7 +118,9 @@ class MainActivity : Activity() {
             if (prefs.enabled) {
                 val consent = VpnService.prepare(this)
                 if (consent != null) startActivityForResult(consent, REQ_VPN_RESUME) else Controller.evaluate()
-            } else startEnable()
+            }
+            // If the bypass is off, do nothing: the activity is exported and another app
+            // must not be able to switch it on by sending this extra.
         }
     }
 

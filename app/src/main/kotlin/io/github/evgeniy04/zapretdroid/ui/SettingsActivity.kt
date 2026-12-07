@@ -58,7 +58,7 @@ class SettingsActivity : Activity() {
         net.addView(Ui.text(this, "DNS-серверы внутри туннеля (через запятую):", 13f))
         val dns = Ui.edit(this, p.dnsServers, "8.8.8.8, 8.8.4.4")
         net.addView(dns)
-        val v6 = Ui.check(this, "IPv6 через туннель, если сеть его поддерживает", p.ipv6Mode == "auto")
+        val v6 = Ui.check(this, "Разрешить IPv6 (если сеть его поддерживает)", p.ipv6Mode == "auto")
         net.addView(v6)
         col.addView(net)
 
