@@ -1,0 +1,56 @@
+name: Проблема / Bug report
+description: Что-то не работает или работает не так
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не прикладывайте личные данные. Журнал приложения не содержит адресов и содержимого трафика, его можно прикладывать.
+        Уязвимости сообщайте приватно, см. SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Версия приложения
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Устройство и версия Android
+      placeholder: "Pixel 8, Android 15"
+    validations:
+      required: true
+  - type: input
+    id: network
+    attributes:
+      label: Провайдер и тип сети
+      placeholder: "МТС, мобильная сеть / Ростелеком, Wi-Fi"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Что не работает
+      multiple: true
+      options:
+        - YouTube
+        - Discord
+        - Discord (голос)
+        - Telegram
+        - Пауза/возобновление при другом VPN
+        - Автозапуск
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Что вы делали и что произошло
+      description: Шаги, ожидаемый и фактический результат. Какая стратегия выбрана (главный экран).
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Журнал событий
+      description: Экран «Журнал событий» в приложении (текст или скриншот).
+      render: text

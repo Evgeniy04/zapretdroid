@@ -1,5 +1,14 @@
 # ZapretDroid
 
+[![Build APK](https://github.com/Evgeniy04/zapretdroid/actions/workflows/build.yml/badge.svg)](https://github.com/Evgeniy04/zapretdroid/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
+![No root](https://img.shields.io/badge/root-не%20нужен-blue)
+
+> **EN:** Rootless Android app that brings [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
+> and [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) to phones: a local VPN with DPI-desync
+> (byedpi) for YouTube/Discord and a built-in WebSocket bridge for Telegram. No telemetry.
+
 Android-приложение, которое переносит на телефон то, что на Windows и macOS делают
 [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) (2.0.0) и
 [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (v1.12.0). Root не нужен.
@@ -101,10 +110,12 @@ DNS-запросы приложений из туннеля шифруются: 
 Скачайте APK из **Releases** или из артефактов последней сборки во вкладке **Actions** и
 установите его, разрешив установку из этого источника.
 
-> Если в репозитории не заданы секреты подписи, каждая сборка в CI подписывается новым
-> отладочным ключом. Тогда новую версию нельзя поставить поверх старой: старую придётся
-> удалить. Чтобы подпись была постоянной, добавьте секреты `ANDROID_KEYSTORE_BASE64`,
-> `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` и `ANDROID_KEY_PASSWORD`.
+Все официальные сборки подписаны одним ключом, поэтому новые версии ставятся поверх старых.
+Скачивайте APK только из этого репозитория.
+
+> Для форков: без секретов подписи CI подписывает APK временным ключом. Свой ключ задаётся
+> секретами `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+> `ANDROID_KEY_PASSWORD` в окружении GitHub, указанном в `.github/workflows/build.yml`.
 
 ## Сборка
 
@@ -120,6 +131,20 @@ ZD_CORE_ONLY=1 ./gradlew :core:test
 
 byedpi собирается задачей Gradle `:app:buildByedpi` как исполняемый файл `libbyedpi.so`
 для каждой ABI. hev-socks5-tunnel собирается через `ndk-build` (`app/src/main/jni`).
+
+## Участие и поддержка
+
+- Сообщить о проблеме или предложить идею: [Issues](https://github.com/Evgeniy04/zapretdroid/issues)
+- Как участвовать: [CONTRIBUTING.md](CONTRIBUTING.md), правила общения: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Уязвимости: [SECURITY.md](SECURITY.md)
+- История изменений: [CHANGELOG.md](CHANGELOG.md)
+- Перенос новых версий zapret и tg-ws-proxy: [UPDATING.md](UPDATING.md)
+
+## Отказ от ответственности
+
+Проект предназначен для восстановления доступа к легальным сервисам и распространяется «как есть»,
+без гарантий. Соблюдайте законы своей страны. Проект не связан с авторами zapret, byedpi,
+tg-ws-proxy, а также с Telegram, Discord и Google.
 
 ## Лицензии
 
