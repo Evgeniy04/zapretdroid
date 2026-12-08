@@ -122,9 +122,9 @@ class MainActivity : Activity() {
     /** Asks for the VPN consent, but never while another VPN is up (prepare() would disconnect it). */
     private fun requestConsentOrStart() {
         if (Controller.foreignVpnNow()) { Controller.evaluate(); return }
-        val consent = VpnService.prepare(this)
-        if (consent != null) {
-            try { startActivityForResult(consent, REQ_VPN_RESUME) } catch (e: ActivityNotFoundException) {
+        val consent = prepareVpn() ?: return
+        if (consent.intent != null) {
+            try { startActivityForResult(consent.intent, REQ_VPN_RESUME) } catch (e: ActivityNotFoundException) {
                 Toast.makeText(this, "На устройстве нет поддержки VPN", Toast.LENGTH_LONG).show()
             }
         } else Controller.evaluate()
@@ -172,9 +172,18 @@ class MainActivity : Activity() {
                 title = "Нет интернета"; color = pal.amber
                 text = "Обход заработает сам, когда появится связь"
             }
+            st == State.RUNNING && Health.sitesOk < 0 -> {
+                title = "Обход включён"; color = pal.green; mode = PowerButton.MODE_BREATHE
+                text = "Проверяю, как он работает в этой сети…"
+            }
+            st == State.RUNNING && !Health.sitesFine -> {
+                title = "Работает не полностью"; color = pal.amber
+                text = if (Health.sitesOk > 0) "Часть заблокированных сайтов в этой сети не открывается"
+                else "В этой сети заблокированные сайты пока не открываются"
+            }
             st == State.RUNNING -> {
                 title = "Обход работает"; color = pal.green; mode = PowerButton.MODE_BREATHE
-                text = "Заблокированные сайты и Telegram открываются как обычно"
+                text = "Заблокированные сайты открываются как обычно"
             }
             st == State.STARTING -> {
                 title = "Включаю…"; color = pal.accent; mode = PowerButton.MODE_PULSE
@@ -204,7 +213,12 @@ class MainActivity : Activity() {
         statusTitle.text = title
         statusText.text = text
         power.show(color, mode)
-        power.contentDescription = if (enabled) "Выключить обход. $title" else "Включить обход"
+        power.contentDescription = when {
+            !enabled -> "Включить обход"
+            st == State.NEED_CONSENT -> "Разрешить подключение. $title"
+            st == State.REVOKED -> "Включить обход снова. $title"
+            else -> "Выключить обход. $title"
+        }
 
         val busy = if (running) Health.busy else null
         busyText.text = busy ?: ""
@@ -242,7 +256,7 @@ class MainActivity : Activity() {
             b.lastOkAt > 0 && b.lastOkAt >= b.lastDeadAt ->
                 Row(pal.green, name, if (b.lastRoute == "ws") "Работает" else "Работает через запасной путь")
             Health.tgChecked && Health.tgRoute != null ->
-                Row(pal.green, name, if (Health.tgRoute == "ws") "Готов к работе" else "Готов к работе (запасной путь)")
+                Row(pal.green, name, if (Health.tgRoute == "ws") "Путь к Telegram найден" else "Найден запасной путь к Telegram")
             Health.tgChecked -> Row(pal.red, name, "На этой сети подключиться не удаётся")
             else -> Row(pal.accent, name, "Проверяю…")
         }
@@ -251,13 +265,18 @@ class MainActivity : Activity() {
     private fun dnsRow(running: Boolean): Row {
         val name = "Защита DNS"
         val d = Controller.engine?.doh
+        if (!prefs.dohEnabled) return Row(pal.grey, name, "Выключена в настройках")
+        if (!running || d == null) return Row(pal.grey, name, "Запросы шифруются после включения")
+        // What actually happened to the latest queries decides, not what a start-up test said.
+        val doh = d.lastDohAt
+        val plain = d.lastPlainAt
         return when {
-            !prefs.dohEnabled -> Row(pal.grey, name, "Выключена в настройках")
-            !running || d == null -> Row(pal.grey, name, "Запросы шифруются после включения")
-            d.anyReachable == true || (d.anyReachable == null && d.viaDoh.get() > 0) -> Row(pal.green, name, "Запросы зашифрованы")
-            d.anyReachable == null -> Row(pal.accent, name, "Проверяю…")
-            prefs.dnsPlainFallback -> Row(pal.amber, name, "Шифрование заблокировано сетью — работает обычный DNS")
-            else -> Row(pal.red, name, "Шифрованный DNS заблокирован сетью")
+            plain > doh -> Row(pal.amber, name, "Шифрование заблокировано сетью — сейчас работает обычный DNS")
+            doh > 0 -> Row(pal.green, name, "Запросы зашифрованы")
+            d.anyReachable == true -> Row(pal.green, name, "Запросы шифруются")
+            d.anyReachable == false && !prefs.dnsPlainFallback -> Row(pal.red, name, "Шифрованный DNS заблокирован сетью")
+            d.anyReachable == false -> Row(pal.amber, name, "Шифрование заблокировано сетью — будет работать обычный DNS")
+            else -> Row(pal.accent, name, "Проверяю…")
         }
     }
 
@@ -363,11 +382,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private class Consent(val intent: Intent?)
+
+    /** VpnService.prepare() that cannot crash the screen; null = Android refused outright. */
+    private fun prepareVpn(): Consent? = try { Consent(VpnService.prepare(this)) } catch (e: Exception) {
+        Toast.makeText(this, "Android не разрешает этому приложению VPN-подключение", Toast.LENGTH_LONG).show()
+        null
+    }
+
     private fun askConsent() {
-        val consent = VpnService.prepare(this)
-        if (consent != null) {
+        val consent = prepareVpn() ?: return
+        if (consent.intent != null) {
             try {
-                startActivityForResult(consent, REQ_VPN)
+                startActivityForResult(consent.intent, REQ_VPN)
             } catch (e: ActivityNotFoundException) {
                 Toast.makeText(this, "На устройстве нет поддержки VPN", Toast.LENGTH_LONG).show()
             }
@@ -380,8 +407,9 @@ class MainActivity : Activity() {
         if (requestCode == REQ_VPN) {
             if (resultCode == RESULT_OK) afterConsent()
             else Toast.makeText(this, "Без этого разрешения обход работать не сможет", Toast.LENGTH_LONG).show()
-        } else if (requestCode == REQ_VPN_RESUME && resultCode == RESULT_OK) {
-            Controller.evaluate()
+        } else if (requestCode == REQ_VPN_RESUME) {
+            // Saying no to the system dialog is how the bypass is switched off from this state.
+            if (resultCode == RESULT_OK) Controller.evaluate() else Controller.disable("разрешение на VPN не дано")
         }
         noticeKey = ""
         refresh()

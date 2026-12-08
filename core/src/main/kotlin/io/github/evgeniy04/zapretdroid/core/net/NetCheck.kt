@@ -26,19 +26,35 @@ object NetCheck {
      */
     val FOREIGN = listOf("8.8.8.8", "9.9.9.9", "www.google.com", "www.wikipedia.org", "www.apple.com", "github.com")
 
-    /** True if a TLS handshake with [host]:443 completes (the certificate is not the point here). */
+    /**
+     * True if [host]:443 answers a TLS handshake. An answer with a certificate this phone does
+     * not trust still counts: the question is whether the network lets the server speak at all.
+     */
     fun tlsReachable(host: String, timeoutMs: Int): Boolean = try {
         val addr = Cidr.parseLiteral(host)?.let { InetAddress.getByAddress(it) } ?: InetAddress.getByName(host)
         val raw = Net.connect(InetSocketAddress(addr, 443), timeoutMs)
         try {
             Net.tls(raw, host, 443, verifyHost = false, timeoutMs = timeoutMs).close()
             true
+        } catch (e: javax.net.ssl.SSLHandshakeException) {
+            generateSequence<Throwable>(e) { it.cause }.take(6).any { it is java.security.cert.CertificateException }
         } finally { closeQuietly(raw) }
     } catch (e: Exception) { false }
 
     class Report(val kind: Kind, val domesticOk: Int, val foreignOk: Int)
 
+    /**
+     * A "white list" verdict is double-checked after a pause: one bad moment on a slow link
+     * must not be reported to the user as a restriction nothing can be done about.
+     */
     fun classify(timeoutMs: Int = 4000): Report {
+        val first = once(timeoutMs)
+        if (first.kind != Kind.WHITELIST) return first
+        try { Thread.sleep(1500) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); return first }
+        return once(timeoutMs)
+    }
+
+    private fun once(timeoutMs: Int): Report {
         val hosts = DOMESTIC + FOREIGN
         val ex = Executors.newFixedThreadPool(hosts.size)
         try {

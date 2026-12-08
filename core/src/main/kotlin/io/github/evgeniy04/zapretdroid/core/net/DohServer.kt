@@ -81,10 +81,11 @@ class DohServer(
     fun resolve(query: ByteArray): ByteArray? {
         val n = endpoints.size
         val canFallBack = fallbackServers.isNotEmpty()
-        // A query must be answered before the client's own timeout (about 5 s on Android), so
-        // when plain DNS is allowed as a fallback, DoH gets a limited time budget per query.
+        // A query must be answered before the client's own timeout (about 5 s on Android).
         val deadline = nowMs() + if (canFallBack) BUDGET_MS else BUDGET_NO_FALLBACK_MS
         var tried = 0
+        // Some endpoint accepted our request: encrypted DNS works, only this answer is missing.
+        var alive = false
         for (i in 0 until n) {
             val idx = (preferred + i) % n
             val now = nowMs()
@@ -101,24 +102,34 @@ class DohServer(
             val left = (deadline - now).coerceAtLeast(MIN_ATTEMPT_MS)
             val r = try { doh(endpoints[idx], query, left) } finally { if (probe) probing.set(idx, 0) }
             if (r.reached) {
-                // Also for an HTTP error: the server is there, it just did not like this query.
-                // (Otherwise one malformed query from any app would switch everybody to plain DNS.)
-                backoff.set(idx, 0)
-                badUntil.set(idx, 0)
-            } else {
-                val k = backoff.incrementAndGet(idx).coerceAtMost(8)
-                badUntil.set(idx, nowMs() + minOf(COOLDOWN_MS shl (k - 1), COOLDOWN_MAX_MS))
-            }
+                alive = true
+                if (r.answer != null || r.httpError) {
+                    // An HTTP error also counts: the server is there, it just did not like this query.
+                    backoff.set(idx, 0)
+                    badUntil.set(idx, 0)
+                } else {
+                    // The request went out but no answer came in time. That says nothing about the
+                    // endpoint (some names are simply slow, and any app can ask for such names),
+                    // so it is not penalised here; a fixed control question decides.
+                    verifyLater(idx)
+                }
+            } else penalise(idx)
             if (r.answer != null) {
                 preferred = idx
                 viaDoh.incrementAndGet()
+                lastDohAt = System.currentTimeMillis()
                 return r.answer
             }
         }
+        // Plain DNS is only for a network where encrypted DNS cannot be reached at all. A query
+        // that merely got no answer is never repeated in clear text: otherwise any app or web
+        // page could make names leak by asking for slow ones.
+        if (alive) { failed.incrementAndGet(); return null }
         for (s in fallbackServers) {
             val ans = plain(s, query)
             if (ans != null) {
                 viaPlain.incrementAndGet()
+                lastPlainAt = System.currentTimeMillis()
                 val t = System.currentTimeMillis()
                 if (t - lastWarn > 600_000) {
                     lastWarn = t
@@ -130,6 +141,32 @@ class DohServer(
         failed.incrementAndGet()
         return null
     }
+
+    private fun penalise(idx: Int) {
+        val k = backoff.incrementAndGet(idx).coerceAtMost(8)
+        badUntil.set(idx, nowMs() + minOf(COOLDOWN_MS shl (k - 1), COOLDOWN_MAX_MS))
+    }
+
+    /**
+     * Asks endpoint [idx] a fixed, always-cached question in the background (one check at a
+     * time per endpoint). Only if that fails too is the endpoint treated as unreachable.
+     */
+    private fun verifyLater(idx: Int) {
+        if (!running || !probing.compareAndSet(idx, 0, 1)) return
+        try {
+            Thread({
+                try {
+                    val q = buildQuery(WARMUP_NAME)
+                    if (q != null && doh(endpoints[idx], q, WARMUP_TIMEOUT_MS).answer == null) penalise(idx)
+                } catch (_: Throwable) {
+                } finally { probing.set(idx, 0) }
+            }, "doh-verify").apply { isDaemon = true; start() }
+        } catch (_: Throwable) { probing.set(idx, 0) }
+    }
+
+    /** When the last answer came over DoH / over plain DNS (wall clock, 0 = never): for the status screen. */
+    @Volatile var lastDohAt = 0L; private set
+    @Volatile var lastPlainAt = 0L; private set
 
     /** Forgets which endpoints were unreachable (call when the network changes). */
     fun resetCooldown() {
@@ -153,10 +190,7 @@ class DohServer(
                     if (r.answer != null) {
                         backoff.set(idx, 0); badUntil.set(idx, 0)
                         if (first.compareAndSet(false, true)) preferred = idx
-                    } else if (!r.reached) {
-                        val k = backoff.incrementAndGet(idx).coerceAtMost(8)
-                        badUntil.set(idx, nowMs() + minOf(COOLDOWN_MS shl (k - 1), COOLDOWN_MAX_MS))
-                    }
+                    } else if (!r.httpError) penalise(idx)
                 } catch (_: Throwable) {
                 } finally {
                     if (left.decrementAndGet() == 0) {
@@ -182,8 +216,11 @@ class DohServer(
         return parseA(ans)
     }
 
-    /** [reached]: the server answered over HTTPS at all (whatever the status). */
-    private class DohResult(val answer: ByteArray?, val reached: Boolean)
+    /**
+     * [reached]: a connection was made and the request went out. [httpError]: the server
+     * answered, but not with a usable DNS message.
+     */
+    private class DohResult(val answer: ByteArray?, val reached: Boolean, val httpError: Boolean = false)
 
     private fun doh(endpoint: String, query: ByteArray, budgetMs: Long): DohResult {
         var reached = false
@@ -199,11 +236,12 @@ class DohServer(
             c.setRequestProperty("Accept", "application/dns-message")
             c.setFixedLengthStreamingMode(query.size)
             c.outputStream.use { it.write(query) }
-            val code = c.responseCode
+            // Connected, TLS done, request sent: from here on a failure is about this query.
             reached = true
+            val code = c.responseCode
             if (code != 200) {
                 runCatching { c.errorStream?.close() }
-                return DohResult(null, true)
+                return DohResult(null, true, httpError = true)
             }
             val out = ByteArrayOutputStream()
             c.inputStream.use { i ->
@@ -212,11 +250,11 @@ class DohServer(
                     val k = i.read(b)
                     if (k < 0) break
                     out.write(b, 0, k)
-                    if (out.size() > 65535) return DohResult(null, true)
+                    if (out.size() > 65535) return DohResult(null, true, httpError = true)
                 }
             }
             val ans = out.toByteArray()
-            if (ans.size < 12) return DohResult(null, true)
+            if (ans.size < 12) return DohResult(null, true, httpError = true)
             // keep the client's transaction id
             ans[0] = query[0]; ans[1] = query[1]
             DohResult(ans, true)
@@ -231,7 +269,9 @@ class DohServer(
         return try {
             DatagramSocket().use { s ->
                 s.soTimeout = 2500
-                s.send(DatagramPacket(query, query.size, InetAddress.getByAddress(ip), 53))
+                // connected: answers from any other address or port are dropped by the system
+                s.connect(InetAddress.getByAddress(ip), 53)
+                s.send(DatagramPacket(query, query.size))
                 val buf = ByteArray(4096)
                 val p = DatagramPacket(buf, buf.size)
                 s.receive(p)
@@ -250,11 +290,11 @@ class DohServer(
 
     companion object {
         private const val TAG = "DoH"
-        private const val WORKERS = 12
+        private const val WORKERS = 32
         private const val CONNECT_TIMEOUT_MS = 1500
-        private const val READ_TIMEOUT_MS = 2500
-        /** Time a query may spend on DoH before plain DNS is used (when that is allowed). */
-        private const val BUDGET_MS = 2500L
+        private const val READ_TIMEOUT_MS = 2000
+        /** Time a query may spend on DoH when plain DNS is allowed as a fallback (two attempts fit). */
+        private const val BUDGET_MS = 4000L
         private const val BUDGET_NO_FALLBACK_MS = 8000L
         private const val MIN_ATTEMPT_MS = 400L
         /** First cooldown of an unreachable endpoint; doubles with every further failure. */

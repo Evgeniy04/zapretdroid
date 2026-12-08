@@ -98,7 +98,7 @@ class Engine(private val ctx: Context) {
                 "ZD_DNS_FROM" to io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS,
                 "ZD_DNS_TO_PORT" to dohPort.toString(),
             ) else emptyMap()
-        })
+        }, onFatal = { io.github.evgeniy04.zapretdroid.Controller.onEngineDead(this) })
         byedpi = p
         if (!p.start()) {
             AppLog.e("engine", "byedpi не запустился")
@@ -128,35 +128,25 @@ class Engine(private val ctx: Context) {
         )
     )
 
-    /** Applies a new strategy / lists without tearing down the tunnel. */
-    @Synchronized
-    fun reloadDesync(): Boolean {
-        files.prepare(prefs)
-        return byedpi?.restart() ?: false
-    }
-
+    /** Runs on a background thread: closing sockets and probing must stay off the main thread. */
     fun onNetworkChanged() {
-        Health.reset()
-        doh?.let { it.resetCooldown(); it.warmUp() }
-        CfProxy.reset()
-        bridge?.let { it.pool.reset(); it.pool.warmup() }
-        val v6 = computeV6()
-        // Another kind of network (Wi-Fi <-> mobile) may need other strategies.
-        val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
-        val oldChain = EngineFiles.chain(prefs)
-        if (key != "none") EngineFiles.netKey = key
-        val chainChanged = EngineFiles.customArgs(prefs) == null && EngineFiles.chain(prefs) != oldChain
-        if (v6 != v6Usable || chainChanged) {
-            Thread({ safely("bg") {
-                synchronized(this) {
-                    if (byedpi != null) {
-                        v6Usable = v6
-                        if (chainChanged) AppLog.i("engine", "сеть сменилась: ${EngineFiles.describe(prefs)}")
-                        byedpi?.restart()
-                    }
-                }
-            } }, "net-switch").apply { isDaemon = true; start() }
-        }
+        Thread({ safely("bg") {
+            Health.reset()
+            doh?.let { it.resetCooldown(); it.warmUp() }
+            CfProxy.reset()
+            bridge?.let { it.pool.reset(); it.pool.warmup() }
+            val v6 = computeV6()
+            // Another kind of network (Wi-Fi <-> mobile) may need other strategies.
+            val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
+            val oldChain = EngineFiles.chain(prefs)
+            if (key != "none") EngineFiles.netKey = key
+            val chainChanged = EngineFiles.customArgs(prefs) == null && EngineFiles.chain(prefs) != oldChain
+            if ((v6 != v6Usable || chainChanged) && byedpi != null) {
+                if (chainChanged) AppLog.i("engine", "сеть сменилась: ${EngineFiles.describe(prefs)}")
+                // byedpi takes its settings at start; it is never restarted on the same port.
+                io.github.evgeniy04.zapretdroid.Controller.reloadConfig()
+            }
+        } }, "net-switch").apply { isDaemon = true; start() }
     }
 
     @Synchronized

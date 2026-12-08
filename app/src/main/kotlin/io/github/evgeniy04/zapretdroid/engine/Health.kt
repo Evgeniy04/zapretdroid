@@ -24,7 +24,11 @@ object Health {
     /** Something is known to be wrong: check again sooner than usual. */
     val problem: Boolean get() = net == Net.WHITELIST || net == Net.NO_INTERNET || (sitesOk >= 0 && !sitesFine)
 
+    /** Bumped by [reset]: a check that started before it must not report its findings. */
+    @Volatile var generation = 0; private set
+
     fun reset() {
+        generation++
         net = Net.UNKNOWN; sitesOk = -1; sitesTotal = 0; tgRoute = null; tgChecked = false; checkedAt = 0
         Controller.notifyChanged()
     }

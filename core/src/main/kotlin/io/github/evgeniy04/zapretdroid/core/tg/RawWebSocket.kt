@@ -17,7 +17,7 @@ class WsHandshakeException(val status: Int, msg: String) : IOException(msg)
 class RawWebSocket private constructor(private val sock: Socket) {
     private val input = BufferedInputStream(sock.getInputStream(), 64 * 1024)
     private val output = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
-    private val writeLock = Any()
+    private val writeLock = java.util.concurrent.locks.ReentrantLock()
     @Volatile var closed = false
         private set
     val createdAt = System.nanoTime()
@@ -28,10 +28,11 @@ class RawWebSocket private constructor(private val sock: Socket) {
 
     fun sendBatch(parts: List<ByteArray>) {
         if (closed) throw IOException("ws closed")
-        synchronized(writeLock) {
+        writeLock.lock()
+        try {
             for (p in parts) writeFrame(OP_BINARY, p)
             output.flush()
-        }
+        } finally { writeLock.unlock() }
     }
 
     private fun writeFrame(op: Int, data: ByteArray) {
@@ -50,6 +51,11 @@ class RawWebSocket private constructor(private val sock: Socket) {
         val masked = ByteArray(len)
         for (i in 0 until len) masked[i] = (data[i].toInt() xor mask[i and 3].toInt()).toByte()
         output.write(masked)
+    }
+
+    private fun control(op: Int, payload: ByteArray) {
+        writeLock.lock()
+        try { runCatching { writeFrame(op, payload); output.flush() } } finally { writeLock.unlock() }
     }
 
     /** Returns next binary message or null on close. */
@@ -79,10 +85,10 @@ class RawWebSocket private constructor(private val sock: Socket) {
             when (op) {
                 OP_CLOSE -> {
                     closed = true
-                    runCatching { synchronized(writeLock) { writeFrame(OP_CLOSE, payload.copyOf(minOf(2, payload.size))); output.flush() } }
+                    control(OP_CLOSE, payload.copyOf(minOf(2, payload.size)))
                     return null
                 }
-                OP_PING -> { runCatching { synchronized(writeLock) { writeFrame(OP_PONG, payload); output.flush() } }; continue }
+                OP_PING -> { control(OP_PONG, payload); continue }
                 OP_PONG -> continue
                 OP_CONT, OP_TEXT, OP_BINARY -> {
                     if (fin && frag == null) return payload
@@ -103,7 +109,11 @@ class RawWebSocket private constructor(private val sock: Socket) {
     fun close() {
         if (!closed) {
             closed = true
-            runCatching { synchronized(writeLock) { writeFrame(OP_CLOSE, ByteArray(0)); output.flush() } }
+            // Say goodbye only if nobody is in the middle of a write: a writer stuck on a dead
+            // connection holds the lock, and closing the socket is what gets it unstuck.
+            if (writeLock.tryLock()) {
+                try { runCatching { writeFrame(OP_CLOSE, ByteArray(0)); output.flush() } } finally { writeLock.unlock() }
+            }
         }
         closeQuietly(sock)
     }
@@ -115,7 +125,8 @@ class RawWebSocket private constructor(private val sock: Socket) {
         private const val OP_CLOSE = 8
         private const val OP_PING = 9
         private const val OP_PONG = 10
-        private const val MAX_MESSAGE = 16L * 1024 * 1024
+        /** Far above any real MTProto packet; bounds what a peer can make us buffer. */
+        private const val MAX_MESSAGE = 8L * 1024 * 1024
         private val rnd = SecureRandom()
 
         /**
@@ -127,13 +138,20 @@ class RawWebSocket private constructor(private val sock: Socket) {
             sni: String? = null, secure: Boolean = true, timeoutMs: Int = 10_000,
         ): RawWebSocket {
             val port = if (secure) 443 else 80
+            // One deadline for everything: name lookup, TCP, TLS and the HTTP upgrade.
+            val deadline = System.nanoTime() / 1_000_000 + timeoutMs
+            fun left(): Int {
+                val l = deadline - System.nanoTime() / 1_000_000
+                if (l <= 0) throw java.net.SocketTimeoutException("ws connect deadline")
+                return l.toInt()
+            }
             val addr = InetSocketAddress(Net.resolve(host), port)
-            val raw = Net.connect(addr, minOf(timeoutMs, 10_000))
+            val raw = Net.connect(addr, minOf(left(), 10_000))
             var sock: Socket = raw
             try {
-                raw.soTimeout = timeoutMs
+                raw.soTimeout = left()
                 runCatching { raw.receiveBufferSize = 256 * 1024; raw.sendBufferSize = 256 * 1024 }
-                if (secure) sock = Net.tls(raw, sni ?: domain, port, verifyHost = sni == null, timeoutMs = timeoutMs)
+                if (secure) sock = Net.tls(raw, sni ?: domain, port, verifyHost = sni == null, timeoutMs = left())
                 val key = Base64.getEncoder().encodeToString(ByteArray(16).also { rnd.nextBytes(it) })
                 val req = "GET $path HTTP/1.1\r\n" +
                     "Host: $domain\r\n" +
@@ -148,6 +166,7 @@ class RawWebSocket private constructor(private val sock: Socket) {
                 val sb = StringBuilder()
                 // read header byte by byte so no frame bytes are consumed
                 while (sb.length < 16384) {
+                    sock.soTimeout = left()
                     val c = inp.read()
                     if (c < 0) break
                     sb.append(c.toChar())

@@ -76,6 +76,6 @@ class MsgSplitter(private val proto: Int) {
 
     private companion object {
         /** Larger declared lengths are not real MTProto packets: stop splitting instead of buffering. */
-        const val MAX_PACKET = 16 * 1024 * 1024
+        const val MAX_PACKET = 4 * 1024 * 1024
     }
 }

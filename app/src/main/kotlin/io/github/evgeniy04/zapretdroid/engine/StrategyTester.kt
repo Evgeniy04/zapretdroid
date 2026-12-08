@@ -99,10 +99,10 @@ object StrategyTester {
             ByedpiOptions(
                 listenPort = port, hostsFile = files.hosts.absolutePath, excludeFile = null,
                 chain = listOfNotNull(s), quicFake = false, discordVoice = false, scope = SCOPE_ALL,
-                ipv4Only = true,
+                ipv4Only = true, tcpTimeoutSec = 3,
             )
         )
-        val p = ByedpiProcess(ctx, port, { args }, autoRestart = false, tag = "tester")
+        val p = ByedpiProcess(ctx, port, { args }, tag = "tester")
         try {
             if (!p.start()) return failed(s, targets.size)
             val res = Probe.checkAll(port, targets, TIMEOUT_MS, resolve)
@@ -118,7 +118,8 @@ object StrategyTester {
 
     /**
      * Addresses of the test sites, looked up once through the app's encrypted DNS (the network's
-     * own DNS often does not know blocked names). Falls back to the system resolver per name.
+     * own DNS often does not know blocked names). Falls back to the system resolver per name,
+     * unless plain DNS is switched off in the settings.
      */
     private fun resolveAll(prefs: Prefs, hosts: List<String>): Map<String, InetAddress> {
         val live = Controller.engine?.doh
@@ -133,8 +134,10 @@ object StrategyTester {
         try {
             val fs = pool.invokeAll(hosts.map { h ->
                 Callable<InetAddress?> {
-                    doh?.lookup(h)?.firstOrNull()
-                        ?: runCatching { InetAddress.getAllByName(h).firstOrNull { it is Inet4Address } }.getOrNull()
+                    // The system resolver sends the name in clear text: only where the settings
+                    // allow plain DNS at all.
+                    doh?.lookup(h)?.firstOrNull() ?: if (doh != null && !prefs.dnsPlainFallback) null
+                    else runCatching { InetAddress.getAllByName(h).firstOrNull { it is Inet4Address } }.getOrNull()
                 }
             }, 12, TimeUnit.SECONDS)
             val out = HashMap<String, InetAddress>()

@@ -13,30 +13,38 @@ import java.util.ArrayDeque
 /**
  * Runs the byedpi executable (shipped as libbyedpi.so in the native library dir)
  * as a child process. Output is kept only in memory, masked, last 20 lines.
+ *
+ * The SOCKS port has no authentication, so what matters is that the listener on it is always
+ * our own child: the port is fresh for every start and is never reused after the child exits.
  */
 class ByedpiProcess(
     private val ctx: Context,
     val port: Int,
     private val argsProvider: () -> List<String>,
-    private val autoRestart: Boolean = true,
     private val tag: String = "byedpi",
     private val env: () -> Map<String, String> = { emptyMap() },
+    /**
+     * Called (on a background thread) when byedpi cannot be brought back on its port. The owner
+     * must stop using the port: whatever answers there now is not our process.
+     */
+    private val onFatal: (() -> Unit)? = null,
 ) {
     @Volatile private var proc: Process? = null
     @Volatile private var stopping = false
     private val lines = ArrayDeque<String>()
-    private var crashes = 0
-    private var firstCrashAt = 0L
 
     val isAlive: Boolean get() = proc?.let { runCatching { it.exitValue(); false }.getOrDefault(true) } ?: false
 
     fun lastLines(): List<String> = synchronized(lines) { lines.toList() }
 
     /** Starts and waits until the port accepts connections. */
+    @Synchronized
     fun start(): Boolean {
         stopping = false
         return spawn()
     }
+
+    private fun alive(p: Process) = runCatching { p.exitValue(); false }.getOrDefault(true)
 
     private fun spawn(): Boolean {
         val exe = executable(ctx)
@@ -65,8 +73,19 @@ class ByedpiProcess(
             val code = runCatching { p.waitFor() }.getOrDefault(-1)
             if (!stopping && proc === p) onUnexpectedExit(code)
         } }, "$tag-out").apply { isDaemon = true; start() }
-        if (!waitPort(port, 4000)) {
+        if (!waitPort(port, 4000) { alive(p) }) {
             AppLog.e(tag, "byedpi не открыл порт (код ${runCatching { p.exitValue() }.getOrNull() ?: "?"})")
+            if (proc === p) { stopping = true; proc = null }
+            runCatching { p.destroy() }
+            return false
+        }
+        // "Something accepts on the port" is not enough: if another app grabbed the port first,
+        // byedpi fails to bind and exits, and the listener is not ours. A byedpi that is still
+        // running a moment later does hold the port (nobody else can bind it then).
+        try { Thread.sleep(350) } catch (e: InterruptedException) { Thread.currentThread().interrupt() }
+        if (!alive(p)) {
+            AppLog.e(tag, "byedpi завершился сразу после запуска (код ${runCatching { p.exitValue() }.getOrNull() ?: "?"})")
+            if (proc === p) { stopping = true; proc = null }
             return false
         }
         return true
@@ -74,20 +93,14 @@ class ByedpiProcess(
 
     private fun onUnexpectedExit(code: Int) {
         AppLog.w(tag, "byedpi завершился (код $code)")
-        if (!autoRestart) return
-        val now = System.currentTimeMillis()
-        if (now - firstCrashAt > 120_000) { firstCrashAt = now; crashes = 0 }
-        crashes++
-        val delay = minOf(1000L shl minOf(crashes - 1, 6), 60_000L)
-        Thread({ safely("bg") {
-            try { Thread.sleep(delay) } catch (_: InterruptedException) { return@Thread }
-            if (!stopping) {
-                AppLog.i(tag, "перезапуск byedpi (попытка $crashes)")
-                spawn()
-            }
-        } }, "$tag-restart").apply { isDaemon = true; start() }
+        // Never started again on the same port: while byedpi is gone, another app could take the
+        // port, and the tunnel would then talk to that app. The owner restarts everything on a
+        // fresh port instead.
+        stopping = true
+        onFatal?.invoke()
     }
 
+    @Synchronized
     fun stop() {
         stopping = true
         val p = proc ?: return
@@ -97,14 +110,6 @@ class ByedpiProcess(
             try { Thread.sleep(1500) } catch (_: InterruptedException) {}
             runCatching { p.exitValue() }.onFailure { runCatching { p.destroyForcibly() } }
         } }, "$tag-kill").apply { isDaemon = true; start() }
-    }
-
-    /** Restarts with fresh arguments on the same port. */
-    fun restart(): Boolean {
-        stop()
-        val deadline = System.currentTimeMillis() + 3000
-        while (System.currentTimeMillis() < deadline && portBusy(port)) Thread.sleep(100)
-        return start()
     }
 
     companion object {
@@ -121,9 +126,11 @@ class ByedpiProcess(
             true
         }.getOrDefault(false)
 
-        fun waitPort(port: Int, timeoutMs: Long): Boolean {
+        /** Waits until something accepts on [port]; gives up early when [stillRunning] says no. */
+        fun waitPort(port: Int, timeoutMs: Long, stillRunning: () -> Boolean = { true }): Boolean {
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
+                if (!stillRunning()) return false
                 if (portBusy(port)) return true
                 Thread.sleep(80)
             }

@@ -16,6 +16,7 @@ import io.github.evgeniy04.zapretdroid.core.tg.MsgSplitter
 import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.core.tg.Obfs
 import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
+import io.github.evgeniy04.zapretdroid.core.tg.TgProbe
 import java.security.MessageDigest
 import java.util.Random
 import javax.crypto.Cipher
@@ -129,7 +130,7 @@ class CoreTest {
         // global IPv6 switch, not the per-group --conn-ip
         assertTrue("--no-ipv6" in args && "--conn-ip" !in args)
         // the timeout is lifted once the server answered
-        assertEquals("3:1", args[args.indexOf("--tcp-timeout") + 1])
+        assertEquals("5:1", args[args.indexOf("--tcp-timeout") + 1])
         // first group refuses TCP to the virtual DNS address, before any --auto
         val firstAuto = args.indexOf("--auto")
         val rst = args.indexOf("--rst")
@@ -174,6 +175,49 @@ class CoreTest {
         assertTrue(after.all { it[0] == "auto=torst,ssl_err" && "--hosts" !in it && "--cache-ttl" in it })
         // and the default group closes the list
         assertEquals(listOf("auto=none"), smart.last())
+        // what was learnt for a listed site is kept long, what was learnt on the fly only briefly
+        fun ttl(g: List<String>) = g[g.indexOf("--cache-ttl") + 1].toInt()
+        assertTrue(tcp.take(chain.size).all { ttl(it) == ByedpiConfig.TTL_LISTED })
+        assertTrue(after.all { ttl(it) == ByedpiConfig.TTL_SMART })
+        assertTrue(ByedpiConfig.TTL_SMART < ByedpiConfig.TTL_LISTED)
+        // the tester may use a shorter blocking timeout
+        val quick = ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, chain, tcpTimeoutSec = 3))
+        assertEquals("3:1", quick[quick.indexOf("--tcp-timeout") + 1])
+    }
+
+    @Test fun telegramProbePacket() {
+        val p = TgProbe.packet(1_700_000_000_000L)
+        assertEquals(44, p.size)
+        val b = java.nio.ByteBuffer.wrap(p).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(40, b.getInt())            // intermediate transport length
+        assertEquals(0L, b.getLong())           // unencrypted message: no auth key
+        val msgId = b.getLong()
+        assertEquals(1_700_000_000L, msgId ushr 32)
+        assertEquals(0L, msgId % 4)
+        assertEquals(20, b.getInt())
+        assertEquals(0xbe7e8ef1.toInt(), b.getInt())
+        // the nonce differs from call to call
+        assertTrue(!p.copyOfRange(28, 44).contentEquals(TgProbe.packet().copyOfRange(28, 44)))
+    }
+
+    @Test fun cfBalancerPrefersWhatCarriedData() {
+        CfProxy.reset()
+        val d = CfProxy.DEFAULT_DOMAINS
+        // a dead TLS session makes port 80 the first thing to try
+        CfProxy.reportDead(2, CfProxy.Choice(d[0], true))
+        assertTrue(!CfProxy.candidates(2, allowPlain = true, plainOnly = false)[0].tls)
+        // unless port 80 is not allowed at all
+        assertTrue(CfProxy.candidates(2, allowPlain = false, plainOnly = false).all { it.tls })
+        // a way that carried data goes first and is remembered per DC
+        val good = CfProxy.Choice(d[3], false)
+        CfProxy.reportAlive(2, good)
+        assertEquals(good, CfProxy.candidates(2, allowPlain = true, plainOnly = false)[0])
+        assertEquals(good, CfProxy.lastChoice(2))
+        assertNull(CfProxy.lastChoice(4))
+        // ... until it goes silent
+        CfProxy.reportDead(2, good)
+        assertNull(CfProxy.lastChoice(2))
+        CfProxy.reset()
     }
 
     @Test fun chainPicker() {
@@ -193,6 +237,7 @@ class CoreTest {
     }
 
     @Test fun cfCandidatesAlternate() {
+        CfProxy.reset()
         val both = CfProxy.candidates(2, allowPlain = true, plainOnly = false)
         assertEquals(CfProxy.DEFAULT_DOMAINS.size * 2, both.size)
         assertEquals(both.size, both.toSet().size)

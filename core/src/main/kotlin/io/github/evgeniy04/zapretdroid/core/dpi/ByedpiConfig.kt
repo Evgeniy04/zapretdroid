@@ -44,6 +44,8 @@ data class ByedpiOptions(
     val ipv4Only: Boolean = false,
     /** The tunnel's virtual DNS address (served over UDP by the in-app resolver), if any. */
     val virtualDns: String? = null,
+    /** Seconds without an acknowledgement from the server after which a connection counts as blocked. */
+    val tcpTimeoutSec: Int = 5,
 )
 
 const val SCOPE_LIST = "list"
@@ -59,10 +61,11 @@ object ByedpiConfig {
         // Global switch (byedpi's --conn-ip is per group and would only cover the first one).
         if (o.ipv4Only) a += "--no-ipv6"
         a += listOf("--debug", "0")
-        // TCP timeout used by the "torst" trigger to detect blocking. ":1" lifts it as soon as the
+        // TCP timeout used by the "torst" trigger to detect blocking: sent data that stays
+        // unacknowledged this long (packets silently dropped). ":1" lifts it as soon as the
         // server has sent something, so a short radio outage does not kill established connections
         // (together with the build-time edit that keeps byedpi from re-arming it, see UPDATING.md).
-        a += listOf("--tcp-timeout", "3:1")
+        a += listOf("--tcp-timeout", "${o.tcpTimeoutSec}:1")
 
         var first = true
         fun group(detect: String = "none") {
@@ -100,23 +103,25 @@ object ByedpiConfig {
         // How byedpi walks the groups: a connection takes the first unconditional group whose
         // filters match; when blocking is detected, only *conditional* (--auto) groups after it
         // are tried. So every unconditional group is followed directly by its own fallbacks.
-        fun tcpGroup(args: List<String>, detect: String, hosts: Boolean) {
+        fun tcpGroup(args: List<String>, detect: String, hosts: Boolean, cacheTtl: Int) {
             group(detect)
             a += listOf("--proto", "tls,http")
             if (hosts) a += listOf("--hosts", o.hostsFile)
-            // Remember which group worked for an address for 28 h (per-group option in byedpi).
-            a += listOf("--cache-ttl", "100800")
+            // How long byedpi remembers which group worked for an address (per-group option).
+            a += listOf("--cache-ttl", cacheTtl.toString())
             a += args
         }
         val listed = o.scope != SCOPE_ALL
         // 1) hosts from the lists (or every host in SCOPE_ALL): desync at once, with fallbacks.
-        tcpGroups.forEachIndexed { i, args -> tcpGroup(args, if (i == 0) "none" else DETECT, hosts = listed) }
+        tcpGroups.forEachIndexed { i, args -> tcpGroup(args, if (i == 0) "none" else DETECT, hosts = listed, cacheTtl = TTL_LISTED) }
         if (o.scope == SCOPE_SMART && tcpGroups.isNotEmpty()) {
             // 2) any other host: plain first ...
             group()
             a += listOf("--proto", "tls,http")
             // ... and the same strategies as soon as it looks blocked.
-            for (args in tcpGroups) tcpGroup(args, DETECT, hosts = false)
+            // byedpi remembers the choice per address, not per site, and an address may be shared
+            // with sites that need no bypass (or are excluded): keep that memory short here.
+            for (args in tcpGroups) tcpGroup(args, DETECT, hosts = false, cacheTtl = TTL_SMART)
         }
         // default group: no desync
         group()
@@ -125,6 +130,9 @@ object ByedpiConfig {
 
     /** Signs of blocking that make byedpi try the next group: timeout/reset and a broken TLS answer. */
     private const val DETECT = "torst,ssl_err"
+    /** 28 h for sites from the lists, 1 h for sites found blocked on the fly. */
+    const val TTL_LISTED = 100800
+    const val TTL_SMART = 3600
 
     class Sanitized(val kept: List<String>, val rejected: List<String>)
 

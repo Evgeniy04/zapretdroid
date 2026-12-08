@@ -98,6 +98,11 @@ class TgSocksServer(private val bridge: TgBridge, port: Int = 0) : LoopbackServe
         }
         val pb = ByteArray(2); i.readFully(pb)
         val port = ((pb[0].toInt() and 0xFF) shl 8) or (pb[1].toInt() and 0xFF)
+        // byedpi sends only Telegram's address ranges here; nothing else is ever connected to,
+        // so this port cannot serve as a general-purpose proxy.
+        if (!TelegramNet.rangeSet.contains(ip)) {
+            o.write(byteArrayOf(5, 2, 0, 1, 0, 0, 0, 0, 0, 0)); return
+        }
         o.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0)); o.flush()
         // MTProto ports are bridged; anything else (e.g. call signalling) goes straight through.
         if (port == 443 || port == 80 || port == 5222 || port == 8443) {

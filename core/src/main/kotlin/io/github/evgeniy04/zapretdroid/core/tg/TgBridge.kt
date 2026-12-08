@@ -40,23 +40,44 @@ class TgBridge(@Volatile var config: TgConfig) {
     @Volatile var lastDeadAt = 0L; private set
 
     /**
-     * Looks for a route to Telegram right now (for the status screen and self-repair):
-     * "ws", "cf", "cf80", or null when neither the direct WebSocket nor a fallback connects.
+     * Looks for a route that really carries data to Telegram right now (for the status screen
+     * and self-repair) and makes it the one sessions use: "ws", "cf", "cf80", or null when
+     * neither the direct WebSocket nor a fallback gets an answer from Telegram.
      */
     fun probeRoute(dc: Int = 2): String? {
-        pool.connectNow(dc, media = false, test = false)?.let { it.close(); return "ws" }
-        if (!config.cfProxyEnabled) return null
-        val c = CfProxy.connect(dc, config.cfAllowPlain, config.cfNoTls) ?: return null
-        c.ws.close()
-        return if (c.choice.tls) "cf" else "cf80"
+        val cfg = config
+        if (cfg.dcRedirects.containsKey(dc) && !pool.routeDown(dc, media = false, test = false)) {
+            val started = pool.clock()
+            val ws = pool.connectNow(dc, media = false, test = false)
+            if (ws != null) {
+                val alive = TgProbe.carriesData(ws, dc)
+                ws.close()
+                if (alive) { pool.reportAlive(dc, false, false, started); return "ws" }
+                pool.reportDead(dc, false, false)
+            }
+        }
+        if (!cfg.cfProxyEnabled) return null
+        repeat(3) {
+            val c = CfProxy.connect(dc, cfg.cfAllowPlain, cfg.cfNoTls) ?: return null
+            val alive = TgProbe.carriesData(c.ws, dc)
+            c.ws.close()
+            if (alive) { CfProxy.reportAlive(dc, c.choice); return if (c.choice.tls) "cf" else "cf80" }
+            CfProxy.reportDead(dc, c.choice)
+        }
+        return null
     }
+
+    /** Closes sessions in which the client has been talking to a silent upstream for too long. */
+    private val watchdog = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "tg-watchdog").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
 
     // Safety net: if bridged sessions to a DC keep dying without a single byte from
     // Telegram, stop bridging that DC for a while and let the client talk to it directly.
     private val deadSessions = java.util.concurrent.ConcurrentHashMap<Int, Int>()
     private val bypassUntil = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
-    private fun bypassed(dc: Int) = (bypassUntil[dc] ?: 0L) > System.currentTimeMillis()
+    private fun bypassed(dc: Int) = (bypassUntil[dc] ?: Long.MIN_VALUE) > pool.clock()
 
     /**
      * [dead] = the upstream side ended the session before the client did and never sent a byte.
@@ -69,7 +90,7 @@ class TgBridge(@Volatile var config: TgConfig) {
         deadSessions[dc] = n
         if (n >= DEAD_LIMIT) {
             deadSessions.remove(dc)
-            bypassUntil[dc] = System.currentTimeMillis() + BYPASS_MS
+            bypassUntil[dc] = pool.clock() + BYPASS_MS
             Log.w(TAG, "DC$dc: мост не отвечает, 10 минут прямое соединение")
         }
     }
@@ -191,7 +212,9 @@ class TgBridge(@Volatile var config: TgConfig) {
         if (rawForPassthrough != null && bypassed(dc)) {
             return passthrough(client, cin, cout, dstIp, dstPort, rawForPassthrough)
         }
+        val startedAt = pool.clock()
         var ws = pool.get(dc, media, test)
+        val pooled = ws != null
         // If the direct WebSocket route has just been failing, do not make the client wait for
         // another attempt: use the fallback at once (the pool keeps retrying in the background).
         if (ws == null && config.dcRedirects.containsKey(dc) && !pool.routeDown(dc, media, test)) {
@@ -206,11 +229,11 @@ class TgBridge(@Volatile var config: TgConfig) {
             via = if (c?.choice?.tls == false) "cf80" else "cf"
         }
         if (ws == null) {
-            connectionsFallback.incrementAndGet()
             if (rawForPassthrough != null) {
                 Log.d(TAG, "$tag: no WS route, direct TCP")
                 return passthrough(client, cin, cout, dstIp, dstPort, rawForPassthrough)
             }
+            connectionsFallback.incrementAndGet()
             val s = Net.connect(InetSocketAddress(InetAddress.getByAddress(dstIp), dstPort), 10_000)
             return tcpReencrypt(client, cin, cout, s, hs, relay, plainPending)
         }
@@ -222,18 +245,39 @@ class TgBridge(@Volatile var config: TgConfig) {
         val gotData = java.util.concurrent.atomic.AtomicBoolean(false)
         val clientDone = java.util.concurrent.atomic.AtomicBoolean(false)
         val upstreamEndedFirst = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Monotonic time of the client's first payload after the init, 0 = none yet.
+        val clientSentAt = AtomicLong(0)
+        val stalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        var stallCheck: java.util.concurrent.Future<*>? = null
+        fun clientSent() {
+            if (!clientSentAt.compareAndSet(0, pool.clock())) return
+            // The upgrade succeeded, but does anything come back? Telegram always answers a
+            // client's first message; silence means the route swallows data.
+            stallCheck = try {
+                watchdog.schedule({
+                    try {
+                        if (!gotData.get()) { stalled.set(true); wsConn.close(); closeQuietly(client) }
+                    } catch (_: Throwable) {}
+                }, STALL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: java.util.concurrent.RejectedExecutionException) { null }
+        }
         try {
             wsConn.send(relay.init)
             if (plainPending.isNotEmpty()) {
                 val enc = plainPending.copyOf().also { relay.tgEnc.apply(it) }
                 val parts = splitter.split(enc, plainPending)
                 if (parts.isNotEmpty()) wsConn.sendBatch(parts)
+                clientSent()
             }
             val down = Thread({
                 try {
                     while (true) {
                         val data = wsConn.recv() ?: break
-                        gotData.set(true)
+                        if (gotData.compareAndSet(false, true)) {
+                            // proof that this route works, as soon as it is there
+                            lastRoute = via; lastOkAt = System.currentTimeMillis()
+                            if (cfChoice != null) CfProxy.reportAlive(dc, cfChoice) else pool.reportAlive(dc, media, test, startedAt)
+                        }
                         bytesDown.addAndGet(data.size.toLong())
                         relay.tgDec.apply(data)
                         hs.clientEnc.apply(data)
@@ -261,6 +305,7 @@ class TgBridge(@Volatile var config: TgConfig) {
                     relay.tgEnc.apply(enc)
                     val parts = splitter.split(enc, plain)
                     if (parts.size == 1) wsConn.send(parts[0]) else if (parts.isNotEmpty()) wsConn.sendBatch(parts)
+                    clientSent()
                 }
                 clientDone.set(true)
                 val tail = splitter.flush()
@@ -273,16 +318,21 @@ class TgBridge(@Volatile var config: TgConfig) {
             }
         } finally {
             wsConn.close()
-            val dead = upstreamEndedFirst.get() && !gotData.get()
-            if (gotData.get()) {
-                lastRoute = via; lastOkAt = System.currentTimeMillis()
-                if (cfChoice == null) pool.reportAlive(dc, media, test)
-            }
+            stallCheck?.cancel(false)
+            val silent = !gotData.get()
+            val sentAt = clientSentAt.get()
+            // The client talked and got nothing back for a while (it may have given up first):
+            // the route swallows data.
+            val blackHole = silent && (stalled.get() || (sentAt != 0L && pool.clock() - sentAt >= STALL_MIN_MS))
+            // The upstream hung up at once. For a connection that had been waiting in the pool this
+            // usually just means it went stale there.
+            val refused = silent && upstreamEndedFirst.get() && !stalled.get()
+            val dead = blackHole || (refused && !pooled)
             if (dead) {
                 lastDeadAt = System.currentTimeMillis()
                 // An accepted WebSocket is no proof that the route carries data: next time try another one.
                 if (cfChoice != null) CfProxy.reportDead(dc, cfChoice) else pool.reportDead(dc, media, test)
-            }
+            } else if (refused) pool.dropIdle(dc, media, test)
             sessionResult(dc, gotData.get(), dead)
         }
     }
@@ -351,7 +401,10 @@ class TgBridge(@Volatile var config: TgConfig) {
         }
     }
 
-    fun shutdown() = pool.shutdown()
+    fun shutdown() {
+        watchdog.shutdownNow()
+        pool.shutdown()
+    }
 
     companion object {
         private const val TAG = "TgBridge"
@@ -367,6 +420,10 @@ class TgBridge(@Volatile var config: TgConfig) {
             return RESERVED_STARTS.any { r -> r[0] == b[0] && r[1] == b[1] && r[2] == b[2] && r[3] == b[3] }
         }
         private const val DEAD_LIMIT = 6
+        /** No answer this long after the client's first message: close the session, the route is dead. */
+        private const val STALL_MS = 12_000L
+        /** If the client gives up earlier, silence of at least this long still counts against the route. */
+        private const val STALL_MIN_MS = 5_000L
         private const val BYPASS_MS = 10 * 60_000L
     }
 }

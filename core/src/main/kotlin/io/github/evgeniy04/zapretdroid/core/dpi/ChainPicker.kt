@@ -17,8 +17,9 @@ object ChainPicker {
         val sorted = scores.filter { it.ok.isNotEmpty() }
             .sortedWith(compareByDescending<Score> { it.ok.size }.thenBy { it.ms })
         // The first strategy is applied to listed sites unconditionally: it must not open fewer
-        // sites than no bypass at all.
-        val first = sorted.firstOrNull { it.ok.size >= baseline.size } ?: return emptyList()
+        // sites than no bypass at all - preferably it keeps every site that opens without it.
+        val first = sorted.firstOrNull { it.ok.containsAll(baseline) }
+            ?: sorted.firstOrNull { it.ok.size >= baseline.size } ?: return emptyList()
         val chain = arrayListOf(first)
         val covered = HashSet(first.ok)
         while (chain.size < max) {

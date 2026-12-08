@@ -41,12 +41,15 @@ object Mask {
     private val ipv4 = Regex("\\b\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?\\b")
     private val ipv6 = Regex("\\b[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{0,4}){2,7}\\b")
     private val host = Regex("\\b([a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}\\b")
+    private val FILE_NAMES = setOf(
+        "libbyedpi.so", "hosts.txt", "exclude.txt", "tg.txt", "stun.bin",
+        "list-general.txt", "list-google.txt", "list-exclude.txt",
+    )
 
     fun apply(s: String): String =
         host.replace(ipv6.replace(ipv4.replace(s, "<ip>"), "<ip6>")) { m ->
-            // keep obviously technical tokens such as file names
-            val v = m.value
-            if (v.endsWith(".txt") || v.endsWith(".bin") || v.endsWith(".so") || v.endsWith(".kt")) v else "<host>"
+            // keep the app's own file names; everything else that looks like a host is hidden
+            if (m.value in FILE_NAMES) m.value else "<host>"
         }
 }
 

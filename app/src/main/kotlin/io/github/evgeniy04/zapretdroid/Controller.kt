@@ -27,6 +27,7 @@ object Controller {
     private const val MSG_PAUSED_HIDDEN = "На устройстве работает VPN, который этому приложению не виден. Обход включится, " +
         "когда он отключится. Если это VPN рабочего профиля — включите в настройках «Не ждать VPN, который не касается этого приложения»"
     private const val BOOT_HOLD_MS = 20_000L
+    private const val BOOT_WINDOW_MS = 180_000L
     private const val MSG_REVOKED = "VPN был отключён системой. Нажмите «Возобновить», чтобы включить обход снова"
     private const val POLL_MS = 5_000L
     private const val REVOKE_GRACE_MS = 20_000L
@@ -95,8 +96,15 @@ object Controller {
      * consent, prepare() silently disconnects whatever VPN is currently active.
      */
     fun foreignVpnKind(): Int {
-        // The tun we would see is our own (a start or stop is in flight).
-        if (ZapretVpnService.holdsTun) return VPN_NONE
+        // Since Android 11 a VPN network names its owner, so another app's VPN is recognised even
+        // while our own tunnel is still being set up or torn down.
+        val precise = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+        if (ZapretVpnService.holdsTun) {
+            // Below Android 11 a VPN network and a tun interface cannot be told from our own.
+            if (!precise) return VPN_NONE
+            if (NetUtil.activeNetworkIsForeignVpn(app)) return VPN_VISIBLE
+            return if (!prefs.ignoreHiddenVpn && NetUtil.foreignVpnActive(app, false)) VPN_HIDDEN else VPN_NONE
+        }
         if (NetUtil.activeNetworkIsForeignVpn(app)) return VPN_VISIBLE
         if (prefs.ignoreHiddenVpn) return VPN_NONE
         return if (NetUtil.foreignVpnActive(app, false) || NetUtil.vpnInterfacePresent()) VPN_HIDDEN else VPN_NONE
@@ -106,8 +114,14 @@ object Controller {
 
     /** Called at boot: other VPN apps start at the same time, give them a moment to show up. */
     fun holdAfterBoot() = ui {
-        holdUntil = SystemClock.elapsedRealtime() + BOOT_HOLD_MS
+        // Only right after a real boot: the boot broadcasts of some vendors can be sent by any
+        // app, and repeating them must not keep the bypass from starting.
+        if (SystemClock.elapsedRealtime() < BOOT_WINDOW_MS && !bootHoldUsed) {
+            bootHoldUsed = true
+            holdUntil = SystemClock.elapsedRealtime() + BOOT_HOLD_MS
+        }
     }
+    private var bootHoldUsed = false
 
     // ---- user actions ----
 
@@ -220,7 +234,13 @@ object Controller {
         clearSince = 0
         holdUntil = 0
         // Safe: either no other VPN is up, or the user explicitly asked to replace it.
-        if (VpnService.prepare(app) != null) {
+        val consent = try { VpnService.prepare(app) } catch (e: Exception) {
+            // e.g. another app's always-on VPN with lockdown, or a restricted profile
+            takeOverOnce = false
+            onVpnFailed("Android не разрешает этому приложению VPN (${e.javaClass.simpleName})")
+            return@ui
+        }
+        if (consent != null) {
             takeOverOnce = false
             setState(State.NEED_CONSENT, "Нажмите, чтобы разрешить VPN-подключение")
             return@ui
@@ -249,10 +269,35 @@ object Controller {
         }
     }
 
-    /** Re-applies strategy / host lists without dropping the tunnel. */
-    fun reloadDesync() {
-        val e = engine ?: return
-        Thread({ safely("bg") { e.reloadDesync() } }, "reload-desync").apply { isDaemon = true; start() }
+    /**
+     * Re-applies strategy / host lists. byedpi reads them at start and is never restarted on
+     * the same port (see ByedpiProcess), so this is a restart of the whole tunnel as well.
+     */
+    fun reloadDesync() = reloadConfig()
+
+    private var engineDeaths = 0
+    private var engineDeathAt = 0L
+
+    /** byedpi of engine [e] exited on its own: its port must not be used any more. */
+    fun onEngineDead(e: Engine) = ui {
+        if (engine !== e || !vpnUp || !prefs.enabled) return@ui
+        val now = SystemClock.elapsedRealtime()
+        if (now - engineDeathAt > 120_000) engineDeaths = 0
+        engineDeathAt = now
+        if (++engineDeaths <= 2) {
+            AppLog.w("ctl", "движок обхода остановился — перезапуск на новом порту")
+            runCatching {
+                app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_RESTART))
+            }
+        } else {
+            // It keeps dying: stop the tunnel instead of leaving it up with nothing behind it.
+            engineDeaths = 0
+            stopVpn()
+            onVpnFailed(
+                if (prefs.strategyMode == "custom") "Движок обхода не запускается — проверьте свои параметры byedpi в настройках"
+                else "Движок обхода не запускается"
+            )
+        }
     }
 
     // ---- events from services ----
@@ -266,6 +311,8 @@ object Controller {
         clearSince = 0
         if (!prefs.enabled) { stopVpn(); return@ui } // switched off while starting
         setState(State.RUNNING)
+        // Also after a restart, when the state itself did not change: there is a new engine.
+        notifyChanged()
     }
 
     fun onVpnFailed(msg: String) = ui {
@@ -292,7 +339,8 @@ object Controller {
         engine = null
         main.removeCallbacks(startTimeout)
         if (state == State.RUNNING || state == State.STARTING) setState(State.OFF)
-        if (prefs.enabled) evaluate()
+        // After an error the retry timer decides when to try again.
+        if (prefs.enabled && state != State.ERROR) evaluate()
     }
 
     /** System revoked our VPN: almost always another VPN app took over. */

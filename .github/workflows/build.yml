@@ -19,6 +19,8 @@ jobs:
     # The signing secrets live in this GitHub environment (the name is historical).
     environment: ANDROID_KEY_ALIAS
     timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +39,7 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
       - name: Prepare signing key
+        id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -52,6 +55,7 @@ jobs:
               echo "keyPassword=$ANDROID_KEY_PASSWORD"
             } > keystore.properties
             echo "Signing with the release key from secrets"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             mkdir -p ~/.android
             if [ ! -f ~/.android/debug.keystore ]; then
@@ -72,7 +76,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A release is published only when the APK is signed with the real release key.
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.signed == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:

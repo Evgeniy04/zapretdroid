@@ -62,7 +62,7 @@ class SettingsActivity : Activity() {
         main.addView(scopeGroup)
         main.addView(Ui.hint(this,
             "В рекомендуемом режиме приложение само замечает, что сайт заблокирован, и включает для него обход. " +
-                "Обычные сайты и банки при этом открываются напрямую, как без приложения."))
+                "Обычные сайты и банки открываются напрямую."))
         col.addView(main)
 
         val basics = Ui.card(this)
@@ -124,7 +124,7 @@ class SettingsActivity : Activity() {
         val voice = Ui.toggle(this, "Голосовые каналы Discord", null, p.discordVoice)
         val autoUpd = Ui.toggle(this, "Обновлять списки сайтов", "Раз в неделю, из репозитория zapret-discord-youtube на GitHub", p.autoUpdateLists)
         listOf(health, quic, voice, autoUpd).forEach { dpi.addView(it.view) }
-        dpi.addView(Ui.hint(this, "Сайты-исключения (обход к ним не применяется никогда):"))
+        dpi.addView(Ui.hint(this, "Сайты-исключения — обход для них не включается (если сайт не делит адрес с заблокированным):"))
         val userExcl = Ui.edit(this, p.userExclude, "bank.ru", multiline = true)
         dpi.addView(userExcl)
         adv.addView(dpi)
@@ -192,7 +192,8 @@ class SettingsActivity : Activity() {
             if (mode == "custom" && customText.isEmpty()) { toast("Введите параметры byedpi или выберите другой способ"); return@save }
 
             fun tunnelKey() = listOf(p.dnsServers, p.dohEnabled, p.dohEndpoints, p.dnsPlainFallback, p.ipv6Mode, p.tgEnabled,
-                p.tgDcRedirects, p.cfProxy, p.cfAllowPlain, p.mtprotoEnabled, p.mtprotoPort).joinToString("|")
+                p.tgDcRedirects, p.cfProxy, p.cfAllowPlain, p.mtprotoEnabled, p.mtprotoPort, p.scope, p.strategyMode,
+                p.customArgs, p.quicFake, p.discordVoice, p.userHosts, p.userExclude).joinToString("|")
             val before = tunnelKey()
             val hiddenChanged = p.ignoreHiddenVpn != hiddenVpn.isChecked
             p.scope = scopes[(scopeGroup.checkedRadioButtonId - 200).coerceIn(0, scopes.size - 1)].first
@@ -216,7 +217,8 @@ class SettingsActivity : Activity() {
             p.cfAllowPlain = cfPlain.isChecked
             p.mtprotoEnabled = mt.isChecked
             p.mtprotoPort = port
-            if (before != tunnelKey()) Controller.reloadConfig() else Controller.reloadDesync()
+            // Everything above is read when the tunnel starts; nothing changed - nothing to restart.
+            if (before != tunnelKey()) Controller.reloadConfig()
             if (hiddenChanged) Controller.evaluate()
             toast("Сохранено")
             finish()

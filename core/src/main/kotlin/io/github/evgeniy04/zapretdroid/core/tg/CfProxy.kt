@@ -59,27 +59,31 @@ object CfProxy {
     class Conn(val ws: RawWebSocket, val choice: Choice)
 
     @Volatile private var domains: List<String> = DEFAULT_DOMAINS
-    private val sticky = ConcurrentHashMap<Int, Choice>()
+    /** DC -> the way that last carried data from Telegram. */
+    private val proven = ConcurrentHashMap<Int, Choice>()
+    /** DC -> the way that last connected (weaker evidence: tried right after [proven]). */
+    private val connected = ConcurrentHashMap<Int, Choice>()
     /** Choice -> monotonic time (ms) until which it is skipped after a failure. */
     private val cooldown = ConcurrentHashMap<Choice, Long>()
-    private val okTls = java.util.concurrent.atomic.AtomicInteger()
-    private val okPlain = java.util.concurrent.atomic.AtomicInteger()
+    // Sessions that carried data minus sessions that connected and stayed silent, per mode.
+    private val scoreTls = java.util.concurrent.atomic.AtomicInteger()
+    private val scorePlain = java.util.concurrent.atomic.AtomicInteger()
 
     private fun nowMs() = System.nanoTime() / 1_000_000
 
     fun setDomains(list: List<String>) {
         if (list.isEmpty() || list.toSet() == domains.toSet()) return
         domains = list.toList()
-        sticky.clear(); cooldown.clear()
+        proven.clear(); connected.clear(); cooldown.clear()
     }
 
     /** Forgets what worked and what did not (the network changed). */
     fun reset() {
-        sticky.clear(); cooldown.clear(); okTls.set(0); okPlain.set(0)
+        proven.clear(); connected.clear(); cooldown.clear(); scoreTls.set(0); scorePlain.set(0)
     }
 
-    /** Which way worked last for [dc], for the status screen; null if none yet. */
-    fun lastChoice(dc: Int): Choice? = sticky[dc]
+    /** The way that last carried data for [dc]; null if none has yet. */
+    fun lastChoice(dc: Int): Choice? = proven[dc]
 
     /**
      * Candidates in the order tg-ws-proxy tries them: what worked last time first, then domains
@@ -90,11 +94,13 @@ object CfProxy {
         val modes = when {
             plainOnly -> listOf(false)
             !allowPlain -> listOf(true)
-            okPlain.get() > okTls.get() -> listOf(false, true)
+            scorePlain.get() > scoreTls.get() -> listOf(false, true)
             else -> listOf(true, false)
         }
         val out = LinkedHashSet<Choice>()
-        sticky[dc]?.let { if (it.tls in modes && it.domain in domains) out += it }
+        for (known in listOf(proven[dc], connected[dc])) {
+            if (known != null && known.tls in modes && known.domain in domains) out += known
+        }
         val doms = domains.shuffled()
         for (round in modes.indices) doms.forEachIndexed { i, d -> out += Choice(d, modes[(i + round) % modes.size]) }
         return out.toList()
@@ -107,13 +113,15 @@ object CfProxy {
      * it is the only one that still works. What travels inside is the same obfuscated MTProto
      * stream a Telegram client sends over plain TCP anyway, so message contents stay encrypted
      * end to end; only the outer TLS wrapper is missing.
+     *
+     * [record] = false leaves the balancer's memory untouched (diagnostics).
      */
-    fun connect(dc: Int, allowPlain: Boolean, plainOnly: Boolean = false, budgetMs: Long = 9_000): Conn? {
+    fun connect(dc: Int, allowPlain: Boolean, plainOnly: Boolean = false, budgetMs: Long = 9_000, record: Boolean = true): Conn? {
         val deadline = nowMs() + budgetMs
         var attempt = 0
         for (c in candidates(dc, allowPlain, plainOnly)) {
             val now = nowMs()
-            if ((cooldown[c] ?: 0L) > now) continue
+            if (record && (cooldown[c] ?: 0L) > now) continue
             val left = deadline - now
             if (left < 800 || attempt >= MAX_ATTEMPTS) break
             val timeout = minOf(TIMEOUTS_MS[minOf(attempt, TIMEOUTS_MS.size - 1)], left).toInt()
@@ -121,24 +129,38 @@ object CfProxy {
             val host = "kws$dc.${c.domain}"
             try {
                 val ws = RawWebSocket.connect(host, host, secure = c.tls, timeoutMs = timeout)
-                sticky[dc] = c
-                (if (c.tls) okTls else okPlain).incrementAndGet()
+                if (record) connected[dc] = c
                 return Conn(ws, c)
             } catch (e: Exception) {
-                cooldown[c] = nowMs() + COOLDOWN_MS
-                if (sticky[dc] == c) sticky.remove(dc)
+                if (record) {
+                    cooldown[c] = nowMs() + COOLDOWN_MS
+                    connected.remove(dc, c)
+                    proven.remove(dc, c)
+                }
                 Log.d(TAG, "cf connect failed tls=${c.tls} (${e.javaClass.simpleName})")
             }
         }
         return null
     }
 
-    /** A session over [c] connected but Telegram never answered through it: avoid it for a while. */
+    /** A session over [c] carried data from Telegram: this is the way to use from now on. */
+    fun reportAlive(dc: Int, c: Choice) {
+        proven[dc] = c
+        cooldown.remove(c)
+        val score = if (c.tls) scoreTls else scorePlain
+        if (score.get() < SCORE_LIMIT) score.incrementAndGet()
+    }
+
+    /**
+     * A session over [c] connected but Telegram never answered through it: avoid it for a while
+     * and make the other mode (TLS / port 80) the first to try.
+     */
     fun reportDead(dc: Int, c: Choice) {
         cooldown[c] = nowMs() + DEAD_COOLDOWN_MS
-        if (sticky[dc] == c) sticky.remove(dc)
-        val counter = if (c.tls) okTls else okPlain
-        if (counter.get() > 0) counter.decrementAndGet()
+        proven.remove(dc, c)
+        connected.remove(dc, c)
+        val score = if (c.tls) scoreTls else scorePlain
+        if (score.get() > -SCORE_LIMIT) score.decrementAndGet()
     }
 
     private const val TAG = "CfProxy"
@@ -146,4 +168,5 @@ object CfProxy {
     private const val MAX_ATTEMPTS = 4
     private const val COOLDOWN_MS = 30_000L
     private const val DEAD_COOLDOWN_MS = 120_000L
+    private const val SCORE_LIMIT = 8
 }

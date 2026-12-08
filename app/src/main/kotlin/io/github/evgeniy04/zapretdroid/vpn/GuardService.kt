@@ -42,16 +42,19 @@ class GuardService : Service() {
     private var registered = false
     @Volatile private var destroyed = false
     private var lastState: State? = null
+    private var lastEngine: Any? = null
     private val listener: () -> Unit = {
         handler.post {
             updateNotification()
             val st = Controller.state
-            if (st == State.RUNNING && lastState != State.RUNNING) {
-                // Check soon after every start: this network may need other strategies.
+            val eng = Controller.engine
+            if (st == State.RUNNING && (lastState != State.RUNNING || (eng != null && eng !== lastEngine))) {
+                // Check soon after every start (and restart): this network may need other strategies.
                 handler.removeCallbacks(healthTick)
                 handler.postDelayed(healthTick, 8_000)
             }
             lastState = st
+            if (eng != null) lastEngine = eng
         }
     }
 
@@ -77,7 +80,9 @@ class GuardService : Service() {
             handler.postDelayed(this, WATCHDOG_INTERVAL)
             if (!Controller.vpnUp) { bad = 0; return }
             val serviceUp = ZapretVpnService.tunnelUp
-            if (serviceUp && ZapretVpnService.tunnelHealthy()) { bad = 0; return }
+            // The tunnel is only as alive as the engine behind it.
+            val engineUp = Controller.engine?.byedpi?.isAlive != false
+            if (serviceUp && engineUp && ZapretVpnService.tunnelHealthy()) { bad = 0; return }
             // Two bad looks in a row, so a restart that is in progress is not mistaken for a failure.
             if (++bad < 2) return
             bad = 0
@@ -178,8 +183,14 @@ class GuardService : Service() {
         override fun run() {
             handler.removeCallbacks(this)
             handler.postDelayed(this, HEALTH_INTERVAL)
-            if (!prefs.healthChecks || !Controller.vpnUp || Care.isRunning) return
+            if (!prefs.healthChecks || !Controller.vpnUp) return
             val tick: Runnable = this
+            if (Care.isRunning) {
+                // A check is in flight (maybe for the previous network): come back when it is over.
+                handler.removeCallbacks(tick)
+                handler.postDelayed(tick, 20_000)
+                return
+            }
             submitBg {
                 Care.run(this@GuardService, deep = false)
                 // Something is wrong (blocked network, bypass not working): look again sooner.
@@ -201,7 +212,7 @@ class GuardService : Service() {
             handler.postDelayed(this, 6 * 3600_000L)
             if (!ListUpdater.isDue(prefs) || !NetUtil.hasInternet(this@GuardService)) return
             submitBg {
-                if (ListUpdater.update(this@GuardService)) Controller.engine?.reloadDesync()
+                if (ListUpdater.update(this@GuardService)) Controller.reloadDesync()
             }
         }
     }
@@ -212,7 +223,11 @@ class GuardService : Service() {
             State.RUNNING -> when (Health.net) {
                 Health.Net.WHITELIST -> "Оператор ограничил интернет" to "Сейчас открываются только разрешённые сайты — обход здесь бессилен"
                 Health.Net.NO_INTERNET -> "Нет интернета" to "Обход включится, когда появится связь"
-                else -> "Обход работает" to (Health.busy ?: "Заблокированные сайты и Telegram открываются как обычно")
+                else -> when {
+                    Health.sitesOk < 0 -> "Обход включён" to (Health.busy ?: "Проверяю, как он работает в этой сети…")
+                    Health.sitesFine -> "Обход работает" to (Health.busy ?: "Заблокированные сайты открываются")
+                    else -> "Обход работает не полностью" to (Health.busy ?: "Часть заблокированных сайтов в этой сети не открывается")
+                }
             }
             State.STARTING -> "Запуск…" to ""
             State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to "Включится сам, когда другой VPN отключится"

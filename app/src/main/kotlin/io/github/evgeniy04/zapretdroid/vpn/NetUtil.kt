@@ -88,6 +88,13 @@ object NetUtil {
         }
     }
 
+    /** True if the network in use wants the user to sign in on a web page first. */
+    fun captivePortal(ctx: Context): Boolean {
+        val cm = cm(ctx)
+        val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+    }
+
     fun hasInternet(ctx: Context): Boolean {
         val cm = cm(ctx)
         val caps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } ?: return false

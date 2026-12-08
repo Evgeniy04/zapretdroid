@@ -44,14 +44,20 @@ object Care {
         val neverTested = auto && prefs.testedChainFor(key).isEmpty() && prefs.lastAutoTestAt(key) == 0L
 
         Health.busy("Проверяю, открываются ли сайты…")
-        var (ok, total) = StrategyTester.quickCheck(e)
+        val gen = Health.generation
+        // The network changed under the check: what was measured belongs to the old one.
+        fun stale() = Controller.engine !== e || Health.generation != gen
+        val (ok, total) = StrategyTester.quickCheck(e)
+        if (stale()) return
         Health.sites(ok, total)
-        var fine = Health.sitesFine
+        val fine = Health.sitesFine
         if (fine) Health.net(Health.Net.OK)
         else {
             // Ordinary blocking or a network where nothing foreign gets through at all?
+            // A network that wants a sign-in page first is neither blocked nor a white list.
+            if (NetUtil.captivePortal(ctx)) { Health.net(Health.Net.NO_INTERNET); Health.checked(); return }
             val rep = NetCheck.classify()
-            if (Controller.engine !== e) return
+            if (stale()) return
             when (rep.kind) {
                 NetCheck.Kind.WHITELIST -> {
                     if (Health.net != Health.Net.WHITELIST) AppLog.w("care", "похоже на «белый список» оператора: открываются только разрешённые сайты")
@@ -77,15 +83,13 @@ object Care {
             val before = EngineFiles.chain(prefs)
             Health.busy("Подбираю способ обхода…")
             StrategyTester.run(ctx) { Health.busy(it) }
-            if (Controller.engine !== e) return
+            if (stale()) return
             if (EngineFiles.chain(prefs) != before) {
                 AppLog.i("care", "найден новый способ обхода: ${EngineFiles.describe(prefs)}")
-                e.reloadDesync()
-                Health.busy("Проверяю результат…")
-                val again = StrategyTester.quickCheck(e)
-                ok = again.first; total = again.second
-                Health.sites(ok, total)
-                fine = Health.sitesFine
+                // Restarts the tunnel with the new chain; the check that follows every start
+                // looks at the result.
+                Controller.reloadDesync()
+                return
             }
         }
 
@@ -93,7 +97,7 @@ object Care {
         if (prefs.tgEnabled && b != null && (deep || !Health.tgChecked || b.lastDeadAt > b.lastOkAt)) {
             Health.busy("Проверяю Telegram…")
             val route = b.probeRoute()
-            if (Controller.engine !== e) return
+            if (stale()) return
             if (route == null && Health.tgRoute != null) AppLog.w("care", "путь к Telegram не найден")
             Health.telegram(route)
         }

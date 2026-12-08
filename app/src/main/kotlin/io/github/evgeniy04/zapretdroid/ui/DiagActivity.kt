@@ -25,6 +25,7 @@ import io.github.evgeniy04.zapretdroid.core.net.closeQuietly
 import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
 import io.github.evgeniy04.zapretdroid.core.tg.RawWebSocket
 import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
+import io.github.evgeniy04.zapretdroid.core.tg.TgProbe
 import io.github.evgeniy04.zapretdroid.core.tg.WsHandshakeException
 import io.github.evgeniy04.zapretdroid.core.tg.WsPool
 import io.github.evgeniy04.zapretdroid.engine.ByedpiProcess
@@ -60,7 +61,8 @@ class DiagActivity : Activity() {
         col.addView(Ui.hint(this,
             "Проверка занимает около минуты. Запускайте её в той сети, где есть проблема, при включённом обходе. " +
                 "Отчёт никуда не отправляется: его можно скопировать и переслать самостоятельно. " +
-                "В нём нет ваших адресов и истории — только результаты обращения к тестовым адресам."))
+                "В нём нет адреса вашего телефона и сайтов, которые вы открывали, — только результаты обращения к тестовым " +
+                "адресам и к DNS-серверам из настроек. Имена тестовых сайтов при проверке «без обхода» узнаются через DNS сети."))
         runBtn = Ui.button(this, "Запустить проверку") { start() }
         col.addView(runBtn)
         col.addView(Ui.softButton(this, "Скопировать отчёт") {
@@ -257,22 +259,28 @@ class DiagActivity : Activity() {
             Net.connect(InetSocketAddress(InetAddress.getByName(TelegramNet.DC_DEFAULT_IPS.getValue(2)), 443), 5000).close(); ""
         }
         val wsIp = prefs.tgDcRedirects.substringAfter(':', "149.154.167.220").substringBefore(',').trim().ifEmpty { "149.154.167.220" }
-        check("WebSocket (обычный)") {
-            RawWebSocket.connect(wsIp, "kws2.web.telegram.org", timeoutMs = 6000).close(); ""
+        fun wsCheck(sni: String?): String {
+            val ws = RawWebSocket.connect(wsIp, "kws2.web.telegram.org", sni = sni, timeoutMs = 6000)
+            try { return if (TgProbe.carriesData(ws, 2)) "данные идут" else throw java.io.IOException("соединение есть, данные не идут") } finally { ws.close() }
         }
-        check("WebSocket (с подменой SNI)") {
-            RawWebSocket.connect(wsIp, "kws2.web.telegram.org", sni = WsPool.FRONTING_SNI, timeoutMs = 6000).close(); ""
+        check("WebSocket (обычный)") { wsCheck(null) }
+        check("WebSocket (с подменой SNI)") { wsCheck(WsPool.FRONTING_SNI) }
+        if (engine == null) {
+            // Without the engine the app's own encrypted DNS is not running, and the names of the
+            // fallback domains are never sent to the network's DNS.
+            line("[ ] резерв через Cloudflare: проверяется только при включённом обходе")
+        } else {
+            // record = false: a diagnostic must not change what the running bridge has learnt.
+            check("резерв через Cloudflare (TLS, порт 443)") {
+                val c = CfProxy.connect(2, allowPlain = false, record = false) ?: throw java.io.IOException("ни один домен не ответил")
+                try { if (TgProbe.carriesData(c.ws, 2)) "данные идут" else throw java.io.IOException("соединение есть, данные не идут") } finally { c.ws.close() }
+            }
+            if (!prefs.cfAllowPlain) line("[ ] резерв через Cloudflare (порт 80): выключен в настройках")
+            else check("резерв через Cloudflare (порт 80)") {
+                val c = CfProxy.connect(2, allowPlain = true, plainOnly = true, record = false) ?: throw java.io.IOException("ни один домен не ответил")
+                try { if (TgProbe.carriesData(c.ws, 2)) "данные идут" else throw java.io.IOException("соединение есть, данные не идут") } finally { c.ws.close() }
+            }
         }
-        check("резерв через Cloudflare (TLS, порт 443)") {
-            val c = CfProxy.connect(2, allowPlain = false) ?: throw java.io.IOException("ни один домен не ответил")
-            c.ws.close(); ""
-        }
-        check("резерв через Cloudflare (порт 80)") {
-            val c = CfProxy.connect(2, allowPlain = true, plainOnly = true) ?: throw java.io.IOException("ни один домен не ответил")
-            c.ws.close(); ""
-        }
-        // The probes above taught the balancer about this network only by accident: start clean.
-        CfProxy.reset()
 
         // ---- blocked services ----
         line()

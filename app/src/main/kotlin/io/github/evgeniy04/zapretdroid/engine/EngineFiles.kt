@@ -35,15 +35,28 @@ class EngineFiles(private val ctx: Context) {
         excl += HostLists.parse(listText("list-exclude.txt"))
         excl += HostLists.parse(prefs.userExclude)
         excl.removeAll(HostLists.parse(prefs.userHosts).toSet())
-        hosts.writeText(desync.joinToString("\n", postfix = "\n"))
-        exclude.writeText(excl.joinToString("\n", postfix = "\n"))
-        tgIpset.writeText(TelegramNet.RANGES.joinToString("\n", postfix = "\n"))
+        write(hosts, desync.joinToString("\n", postfix = "\n"))
+        write(exclude, excl.joinToString("\n", postfix = "\n"))
+        write(tgIpset, TelegramNet.RANGES.joinToString("\n", postfix = "\n"))
         copyAsset("bin/quic_initial_www_google_com.bin", quic)
         copyAsset("bin/stun.bin", stun)
     }
 
+    /** Replaces [f] in one step, so a byedpi that is just starting never reads half a file. */
+    private fun write(f: File, text: String) {
+        if (f.isFile && runCatching { f.readText() }.getOrNull() == text) return
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
+    }
+
     private fun copyAsset(name: String, to: File) {
-        runCatching { ctx.assets.open(name).use { i -> to.outputStream().use { i.copyTo(it) } } }
+        if (to.isFile && to.length() > 0) return
+        runCatching {
+            val tmp = File(to.parentFile, to.name + ".tmp")
+            ctx.assets.open(name).use { i -> tmp.outputStream().use { i.copyTo(it) } }
+            if (!tmp.renameTo(to)) tmp.delete()
+        }
     }
 
     fun hasExclude() = exclude.isFile && exclude.length() > 1

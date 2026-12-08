@@ -44,8 +44,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".ui.SettingsActivity" android:exported="false" />
-        <activity android:name=".ui.AppsActivity" android:exported="false" />
+        <!-- Rotation must not throw away what was typed: these screens simply re-lay themselves out. -->
+        <activity android:name=".ui.SettingsActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard" />
+        <activity android:name=".ui.AppsActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard" />
         <activity android:name=".ui.LogActivity" android:exported="false" />
         <activity android:name=".ui.DiagActivity" android:exported="false" />
 
