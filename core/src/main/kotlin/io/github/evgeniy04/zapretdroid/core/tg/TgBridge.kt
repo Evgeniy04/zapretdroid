@@ -270,7 +270,11 @@ class TgBridge(@Volatile var config: TgConfig) {
         var ws = pool.get(dc, media, test)
         // If the direct WebSocket route has just been failing, do not make the client wait for
         // another attempt: use the fallback at once (the pool keeps retrying in the background).
-        if (ws == null && config.dcRedirects.containsKey(dc) && !pool.routeDown(dc, media, test)) {
+        // The same when the direct route has not connected once on this network yet, while a
+        // fallback is already known to carry data.
+        if (ws == null && config.dcRedirects.containsKey(dc) && !pool.routeDown(dc, media, test) &&
+            (test || !config.cfProxyEnabled || pool.proved(dc, media, test) || CfProxy.lastChoice(dc) == null)
+        ) {
             ws = pool.connectNow(dc, media, test)
         }
         var via = "ws"

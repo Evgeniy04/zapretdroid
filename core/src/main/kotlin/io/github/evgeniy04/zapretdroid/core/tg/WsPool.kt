@@ -120,10 +120,17 @@ class WsPool(@Volatile var config: TgConfig) {
     }
 
     // call with lock held
-    private fun markOk(key: Key) { failures.remove(key); retryAfter.remove(key) }
+    private fun markOk(key: Key) { failures.remove(key); retryAfter.remove(key); proved.add(key); downHints.remove(key) }
+
+    /** Keys the direct route has connected for since the last [reset]. */
+    private val proved = HashSet<Key>()
+
+    /** True once the direct WebSocket route has connected on this network. */
+    fun proved(dc: Int, media: Boolean, test: Boolean): Boolean = synchronized(lock) { Key(dc, media, test) in proved }
 
     // call with lock held
     private fun markFailed(key: Key): Long {
+        downHints[key] = nowMs()
         val f = (failures[key] ?: 0) + 1
         failures[key] = f
         val delay = minOf(BACKOFF_MS shl minOf(f - 1, 8), BACKOFF_MAX_MS)
@@ -217,13 +224,63 @@ class WsPool(@Volatile var config: TgConfig) {
 
     fun warmup() {
         synchronized(lock) {
-            for ((dc, ip) in config.dcRedirects) for (m in listOf(false, true)) scheduleRefill(Key(dc, m, false), ip)
+            val now = nowMs()
+            for ((dc, ip) in config.dcRedirects) for (m in listOf(false, true)) {
+                val key = Key(dc, m, false)
+                // The pool before this one (same network, a moment ago) could not connect: do not
+                // make the first clients wait for the same failure again. The refill started
+                // right below finds out whether the route is back.
+                val hint = downHints[key]
+                if (hint != null && now - hint < HINT_MS && key !in proved && key !in failures) failures[key] = 1
+                scheduleRefill(key, ip)
+            }
+            if (stopped || !config.cfProxyEnabled) return
+            val gen = generation
+            val dcs = config.dcRedirects.keys.toList()
+            try { exec.execute { scout(dcs, gen) } } catch (e: java.util.concurrent.RejectedExecutionException) {}
         }
     }
 
+    /**
+     * Looks for a working fallback early, so that clients do not have to wait for it when the
+     * direct route turns out to be closed (on many mobile networks it is). Does nothing for a
+     * DC whose direct route connects within a moment.
+     */
+    private fun scout(dcs: List<Int>, gen: Int) {
+        try {
+            Thread.sleep(SCOUT_DELAY_MS)
+            for (dc in dcs) {
+                val cfg = config
+                val skip = synchronized(lock) { stopped || gen != generation || Key(dc, false, false) in proved }
+                if (skip || !cfg.cfProxyEnabled || CfProxy.lastChoice(dc) != null) continue
+                // both ways at once: which of TLS and port 80 gets through differs from network to network
+                val plain = if (cfg.cfAllowPlain) exec.submit<Pair<CfProxy.Conn, Boolean>?> { tryFallback(dc, plainOnly = true) } else null
+                val tls = if (!cfg.cfNoTls) tryFallback(dc, plainOnly = false) else null
+                val p = plain?.let { runCatching { it.get() }.getOrNull() }
+                for (r in listOf(p, tls)) { // TLS is reported last: if both work, it is the one to use
+                    if (r == null) continue
+                    if (r.second) CfProxy.reportAlive(dc, r.first.choice, r.first.epoch) else CfProxy.reportDead(dc, r.first.choice, r.first.epoch)
+                }
+            }
+        } catch (e: Throwable) {
+            // interrupted by shutdown; must not escape the thread
+        }
+    }
+
+    private fun tryFallback(dc: Int, plainOnly: Boolean): Pair<CfProxy.Conn, Boolean>? {
+        val c = CfProxy.connect(dc, allowPlain = plainOnly, plainOnly = plainOnly) ?: return null
+        val alive = TgProbe.carriesData(c.ws, dc)
+        c.ws.close()
+        return c to alive
+    }
+
     /** Drops all idle connections and back-off state (e.g. after a network change). */
-    fun reset() {
+    fun reset() = reset(sameNetwork = false)
+
+    private fun reset(sameNetwork: Boolean) {
         synchronized(lock) {
+            if (!sameNetwork) downHints.clear()
+            proved.clear()
             idle.values.forEach { q -> q.forEach { it.close() } }
             idle.clear(); failures.clear(); retryAfter.clear(); deadStrikes.clear(); deadUntil.clear(); lastDeadAt.clear()
             generation++ // refills still running notice this, give up and start again for the new generation
@@ -233,7 +290,7 @@ class WsPool(@Volatile var config: TgConfig) {
 
     fun shutdown() {
         stopped = true
-        reset()
+        reset(sameNetwork = true) // what was learnt about the network is of use to the next pool
         exec.shutdownNow()
     }
 
@@ -248,6 +305,17 @@ class WsPool(@Volatile var config: TgConfig) {
         private const val BACKOFF_MAX_MS = 600_000L
         private const val DEAD_MS = 120_000L
         private const val DEAD_MAX_MS = 1_800_000L
+        private const val SCOUT_DELAY_MS = 2_500L
+        private const val HINT_MS = 600_000L
+
+        /**
+         * Keys whose direct route could not be connected lately -> when. Shared by all pools of
+         * the process, so that a new engine on the same network starts with what the previous
+         * one found out. Cleared when the network changes.
+         */
+        private val downHints = java.util.concurrent.ConcurrentHashMap<Any, Long>()
+
+        fun forgetNetwork() = downHints.clear()
         /** SNI used by tg-ws-proxy for domain fronting. */
         const val FRONTING_SNI = "sprinthost.ru"
     }

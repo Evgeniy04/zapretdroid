@@ -114,23 +114,46 @@ class DohServer(
             }
         }
         val order = if (healthy.isNotEmpty() || canFallBack) healthy else resting
-        var tried = 0
-        // Endpoints that took the request: each of them may hold this worker for a full read time-out.
+        // Endpoints are asked one after another, but without waiting for a slow one: if the
+        // endpoint asked first has not answered within HEDGE_MS, the next one is asked as well,
+        // and the first answer wins. On networks where a new connection to some of the servers
+        // takes seconds (seen on mobile networks), this keeps name resolution quick.
+        val results = java.util.concurrent.LinkedBlockingQueue<Attempt>()
+        val pending = HashSet<Int>()
+        var next = 0
+        var lastLaunch = 0L
+        // Endpoints that took the request and gave no usable answer.
         var reached = 0
         // An endpoint took our request and then stayed silent: encrypted DNS is there, only this
         // answer is missing.
         var silent = false
-        // Not every usable endpoint got its turn (time or attempts ran out).
-        var untried = false
-        for (idx in order) {
+        fun canLaunch() = next < order.size && reached < MAX_ATTEMPTS && pending.size < HEDGE_MAX &&
+            deadline - nowMs() >= MIN_ATTEMPT_MS
+        fun launch() {
+            val idx = order[next++]
+            val left = deadline - nowMs()
+            pending += idx
+            lastLaunch = nowMs()
+            val task = Runnable {
+                val r = try { doh(endpoints[idx], query, left) } catch (t: Throwable) { DohResult(null, false) }
+                results.offer(Attempt(idx, r, left >= CONNECT_TIMEOUT_MS))
+            }
+            try { attempts.execute(task) } catch (e: java.util.concurrent.RejectedExecutionException) { task.run() }
+        }
+        while (pending.isNotEmpty() || canLaunch()) {
             val now = nowMs()
-            if (reached >= MAX_ATTEMPTS || (tried > 0 && deadline - now < MIN_ATTEMPT_MS)) { untried = true; break }
-            tried++
-            val left = (deadline - now).coerceAtLeast(MIN_ATTEMPT_MS)
-            val r = doh(endpoints[idx], query, left)
+            if (now >= deadline) break
+            if (pending.isEmpty()) { launch(); continue }
+            val hedgeIn = if (canLaunch()) lastLaunch + HEDGE_MS - now else Long.MAX_VALUE
+            if (hedgeIn <= 0) { launch(); continue }
+            val a = try {
+                results.poll(minOf(hedgeIn, deadline - now), TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) { Thread.currentThread().interrupt(); break } ?: continue
+            pending -= a.idx
+            val r = a.r
             if (r.answer != null) {
-                backoff.set(idx, 0); badUntil.set(idx, 0)
-                preferred = idx
+                backoff.set(a.idx, 0); badUntil.set(a.idx, 0)
+                preferred = a.idx
                 viaDoh.incrementAndGet()
                 lastDohAt = System.currentTimeMillis()
                 return r.answer
@@ -139,17 +162,21 @@ class DohServer(
                 // The server refused this request (or sent rubbish). Whether that is about the
                 // query or about the server, the control question tells; the next endpoint is
                 // tried, and this does not count as "encrypted DNS works".
-                r.httpError -> { reached++; verifyLater(idx) }
+                r.httpError -> { reached++; verifyLater(a.idx) }
                 // The request went out but no answer came in time. That says nothing about the
                 // endpoint (some names are simply slow, and any app can ask for such names),
                 // so it is not penalised here either.
-                r.reached -> { reached++; silent = true; verifyLater(idx) }
+                r.reached -> { reached++; silent = true; verifyLater(a.idx) }
                 // Could not connect at all. Only an attempt that had the whole connect time-out
                 // proves anything.
-                left >= CONNECT_TIMEOUT_MS -> penalise(idx)
-                else -> verifyLater(idx)
+                a.fullConnect -> penalise(a.idx)
+                else -> verifyLater(a.idx)
             }
         }
+        // What is still in flight is not known to be unreachable: the control question decides.
+        for (idx in pending) verifyLater(idx)
+        // Not every usable endpoint has given its verdict (time or attempts ran out).
+        val untried = next < order.size || pending.isNotEmpty()
         // Plain DNS is only for a network where encrypted DNS cannot be used at all: every
         // endpoint that is not known to be unreachable has just been tried, and none of them
         // took the request. A query that merely got no answer, or that ran out of time before
@@ -322,6 +349,14 @@ class DohServer(
      * [reached]: a connection was made and the request went out. [httpError]: the server
      * answered, but not with a usable DNS message.
      */
+    private class Attempt(val idx: Int, val r: DohResult, val fullConnect: Boolean)
+
+    /** Runs the requests of [ask]; bounded, so a flood of questions cannot create threads without limit. */
+    private val attempts = ThreadPoolExecutor(
+        0, 128, 20, TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue(),
+        { r -> Thread(r, "doh-try").apply { isDaemon = true } },
+    )
+
     private class DohResult(val answer: ByteArray?, val reached: Boolean, val httpError: Boolean = false)
 
     private fun doh(endpoint: String, query: ByteArray, budgetMs: Long): DohResult {
@@ -389,14 +424,21 @@ class DohServer(
         guard.clear()
         runCatching { socket.close() }
         exec.shutdownNow()
+        attempts.shutdownNow()
     }
 
     companion object {
         private const val TAG = "DoH"
         private const val WORKERS = 64
-        private const val CONNECT_TIMEOUT_MS = 1500
-        private const val READ_TIMEOUT_MS = 2000
-        /** Time a query may spend on DoH when plain DNS is allowed as a fallback (two attempts fit). */
+        // Generous: on some mobile networks a new connection to a foreign server takes 2-3 s.
+        // A slow endpoint does not hold a query up, because the next one is asked meanwhile.
+        private const val CONNECT_TIMEOUT_MS = 3000
+        private const val READ_TIMEOUT_MS = 3000
+        /** After this long without an answer the next endpoint is asked as well. */
+        private const val HEDGE_MS = 500L
+        /** Endpoints asked at the same time, at most. */
+        private const val HEDGE_MAX = 3
+        /** Time a query may spend on DoH when plain DNS is allowed as a fallback. */
         private const val BUDGET_MS = 4000L
         private const val BUDGET_NO_FALLBACK_MS = 4500L
         private const val MIN_ATTEMPT_MS = 400L
@@ -425,7 +467,7 @@ class DohServer(
         /** Defaults of earlier versions; a stored copy of them is replaced by the current defaults. */
         val LEGACY_DEFAULTS = listOf("https://8.8.8.8/dns-query, https://8.8.4.4/dns-query, https://1.1.1.1/dns-query")
         private const val WARMUP_NAME = "example.com"
-        private const val WARMUP_TIMEOUT_MS = 3000L
+        private const val WARMUP_TIMEOUT_MS = 5000L
 
         /** Accepts only https://<IP literal>/path endpoints. */
         fun parseEndpoints(s: String): List<String> =

@@ -80,9 +80,12 @@ object Care {
             CfProxy.reset()
             e.bridge?.let { it.pool.reset(); it.pool.warmup() }
         }
+        // What works is left alone: tuning means dozens of test connections to blocked sites
+        // and a new engine afterwards. It runs when sites do not open (at once on a network never
+        // tuned for, otherwise not more often than every few hours) or when the user asks.
         val due = deep || neverTested || System.currentTimeMillis() - prefs.lastAutoTestAt(key) >= RETEST_EVERY_MS
-        if (auto && due && (!fine || deep || neverTested)) {
-            if (neverTested) AppLog.i("care", "новая сеть — подбираю способ обхода")
+        if (auto && due && (!fine || deep)) {
+            if (neverTested && !deep) AppLog.i("care", "сайты не открываются — подбираю способ обхода для этой сети")
             prefs.setLastAutoTestAt(key, System.currentTimeMillis())
             val before = EngineFiles.chain(prefs)
             Health.busy("Подбираю способ обхода…")

@@ -28,7 +28,10 @@ object StrategyTester {
     data class Item(val id: String, val title: String, val ok: Set<String>, val total: Int, val ms: Long)
     data class Report(val baseline: Item, val items: List<Item>, val chain: List<String>)
 
-    private const val PARALLEL = 6
+    // Few at a time: every strategy opens a connection to each test site, and a burst of
+    // dozens of failing connections to blocked sites is exactly what filtering equipment (and
+    // an operator's address translation) reacts to badly.
+    private const val PARALLEL = 3
     private const val TIMEOUT_MS = 5000
 
     private val running = AtomicBoolean(false)
@@ -63,10 +66,21 @@ object StrategyTester {
                         items += runCatching { f.get() }.getOrElse { failed(batch[i], targets.size) }
                     }
                     done += batch.size
+                    // Nothing can beat a strategy that opens everything: no need to go on knocking.
+                    if (items.any { it.ok.size == targets.size }) break
                 }
             } finally { pool.shutdownNow() }
             val sorted = items.sortedWith(compareByDescending<Item> { it.ok.size }.thenBy { it.ms })
-            val chain = ChainPicker.pick(baseline.ok, sorted.map { ChainPicker.Score(it.id, it.ok, it.ms) })
+            var chain = ChainPicker.pick(baseline.ok, sorted.map { ChainPicker.Score(it.id, it.ok, it.ms) })
+            // The chain in use is replaced only by one that did better in this very test: a change
+            // costs a restart of the engine and everything it has learnt about the sites.
+            val byId = items.associateBy { it.id }
+            fun cover(ids: List<String>) = ids.flatMap { byId[it]?.ok ?: emptySet() }.toSet().size
+            fun first(ids: List<String>) = ids.firstOrNull()?.let { byId[it]?.ok?.size } ?: 0
+            val current = EngineFiles.chain(prefs).map { it.id }
+            if (prefs.strategyMode == "auto" && chain.isNotEmpty() &&
+                (cover(chain) < cover(current) || (cover(chain) == cover(current) && first(chain) <= first(current)))
+            ) chain = current
             // Only if the network did not change under the test: the result belongs to that network.
             if (chain.isNotEmpty() && io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx) == netKey) {
                 prefs.setTestedChainFor(netKey, chain)
@@ -76,10 +90,7 @@ object StrategyTester {
             prefs.lastTestSummary = buildString {
                 append("Без обхода: ${baseline.ok.size}/${baseline.total}")
                 if (best != null) append("; лучший способ: ${best.title} ${best.ok.size}/${best.total}")
-                if (chain.size > 1) {
-                    val covered = sorted.filter { it.id in chain }.flatMap { it.ok }.toSet().size
-                    append("; вместе: $covered/${baseline.total}")
-                }
+                if (chain.size > 1) append("; вместе: ${cover(chain)}/${baseline.total}")
             }
             AppLog.i("tester", "подбор завершён: ${prefs.lastTestSummary}")
             return Report(baseline, sorted, chain)
@@ -157,7 +168,14 @@ object StrategyTester {
         if (port <= 0) return 0 to QUICK.size
         val doh = e.doh
         val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-        val r = Probe.checkAll(port, QUICK, 6000, resolve)
-        return r.count { it.ok } to QUICK.size
+        // The first connection to a site may need one or two strategies of the chain to fail
+        // first (about 5 s each); the engine then remembers what worked. So: a generous time
+        // limit, and one more try for what failed - the question is whether the site opens,
+        // not whether it opens at the first attempt.
+        val first = Probe.checkAll(port, QUICK, 9000, resolve)
+        val again = first.filter { !it.ok }.map { it.host }
+        val second = if (again.isEmpty() || again.size == QUICK.size && first.all { it.stage == "DNS" }) emptyList()
+            else Probe.checkAll(port, again, 9000, resolve)
+        return (first.count { it.ok } + second.count { it.ok }) to QUICK.size
     }
 }

@@ -24,7 +24,8 @@ object Probe {
     /** Sites blocked in Russia that are not in the zapret lists: shows how far "any site" mode reaches. */
     val EXTRA_TARGETS = listOf("www.instagram.com", "x.com", "rutracker.org")
 
-    data class Result(val host: String, val ok: Boolean, val ms: Long)
+    /** [stage]: where a failed check stopped ("DNS", "proxy", "TLS", "HTTP"); empty when it passed. */
+    data class Result(val host: String, val ok: Boolean, val ms: Long, val stage: String = "")
 
     /**
      * Opens host:443 through SOCKS5 at 127.0.0.1:[socksPort]. The name is resolved by [resolve]
@@ -35,16 +36,18 @@ object Probe {
         val start = System.nanoTime()
         var raw: Socket? = null
         var tls: Socket? = null
+        var stage = "DNS"
         try {
             val ip4 = resolve?.let { r -> runCatching { r(host) }.getOrNull()?.address?.takeIf { it.size == 4 } }
-            if (resolve != null && ip4 == null) return Result(host, false, (System.nanoTime() - start) / 1_000_000)
+            if (resolve != null && ip4 == null) return Result(host, false, (System.nanoTime() - start) / 1_000_000, stage)
+            stage = "proxy"
             raw = Socket()
             raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
             raw.soTimeout = timeoutMs
             val o = raw.getOutputStream(); val i = raw.getInputStream()
             o.write(byteArrayOf(5, 1, 0)); o.flush()
             val g = ByteArray(2); i.readFully(g)
-            if (g[0].toInt() != 5 || g[1].toInt() != 0) return Result(host, false, 0)
+            if (g[0].toInt() != 5 || g[1].toInt() != 0) return Result(host, false, 0, stage)
             if (ip4 != null) {
                 o.write(byteArrayOf(5, 1, 0, 1) + ip4 + byteArrayOf(1, 0xBB.toByte()))
             } else {
@@ -53,10 +56,12 @@ object Probe {
             }
             o.flush()
             val r = ByteArray(4); i.readFully(r)
-            if (r[1].toInt() != 0) return Result(host, false, 0)
+            if (r[1].toInt() != 0) return Result(host, false, 0, stage)
             val skip = when (r[3].toInt()) { 1 -> 6; 4 -> 18; 3 -> i.read() + 2; else -> 6 }
             i.readFully(ByteArray(skip))
+            stage = "TLS"
             tls = Net.tls(raw, host, 443, verifyHost = true, timeoutMs = timeoutMs)
+            stage = "HTTP"
             val req = "HEAD / HTTP/1.1\r\nHost: $host\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
             tls.getOutputStream().apply { write(req.toByteArray()); flush() }
             val buf = ByteArray(16)
@@ -64,9 +69,9 @@ object Probe {
             val ti = tls.getInputStream()
             while (n < 5) { val k = ti.read(buf, n, buf.size - n); if (k < 0) break; n += k }
             val ok = n >= 5 && String(buf, 0, 5, Charsets.US_ASCII) == "HTTP/"
-            return Result(host, ok, (System.nanoTime() - start) / 1_000_000)
+            return Result(host, ok, (System.nanoTime() - start) / 1_000_000, if (ok) "" else stage)
         } catch (e: Exception) {
-            return Result(host, false, (System.nanoTime() - start) / 1_000_000)
+            return Result(host, false, (System.nanoTime() - start) / 1_000_000, stage)
         } finally {
             closeQuietly(tls, raw)
         }
@@ -79,7 +84,7 @@ object Probe {
         val ex = Executors.newFixedThreadPool(hosts.size.coerceIn(1, 10))
         try {
             val fs = ex.invokeAll(hosts.map { h -> Callable { check(socksPort, h, timeoutMs, resolve) } }, timeoutMs * 3L, TimeUnit.MILLISECONDS)
-            return fs.mapIndexed { idx, f -> runCatching { f.get() }.getOrElse { Result(hosts[idx], false, 0) } }
+            return fs.mapIndexed { idx, f -> runCatching { f.get() }.getOrElse { Result(hosts[idx], false, 0, "time") } }
         } finally { ex.shutdownNow() }
     }
 }

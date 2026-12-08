@@ -56,7 +56,15 @@ class Engine(private val ctx: Context) {
         if (!StrategyTester.isRunning) ByedpiProcess.killStale()
         EngineFiles.netKey = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
         Health.reset()
-        CfProxy.reset()
+        // What was learnt about the routes to Telegram stays valid for a new engine on the same
+        // network a moment later (new settings, a new strategy); on another network it does not.
+        val net = EngineFiles.netKey
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (net != lastNet || now - lastStopAt > 600_000) {
+            CfProxy.reset()
+            io.github.evgeniy04.zapretdroid.core.tg.WsPool.forgetNetwork()
+        }
+        lastNet = net
         files.prepare(prefs)
         v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
@@ -152,6 +160,7 @@ class Engine(private val ctx: Context) {
 
     @Synchronized
     fun stop() {
+        if (byedpi != null) lastStopAt = android.os.SystemClock.elapsedRealtime()
         byedpi?.stop(); byedpi = null
         // Fail closed: a bridge thread that is still winding down must not fall back to the
         // system resolver for the fallback domain names.
@@ -160,5 +169,10 @@ class Engine(private val ctx: Context) {
         tgSocks?.stop(); tgSocks = null
         mtproto?.stop(); mtproto = null
         bridge?.shutdown(); bridge = null
+    }
+
+    companion object {
+        @Volatile private var lastNet = ""
+        @Volatile private var lastStopAt = 0L
     }
 }

@@ -32,12 +32,14 @@ object ListUpdater {
             if (!HostLists.looksValid(text, if (name == "list-google.txt") 3 else 5)) continue
             okCount++
             val f = File(files.listsDir, name)
-            val old = runCatching { f.readText() }.getOrNull()
+            // Compared with what is in use now (the bundled copy if nothing was downloaded yet),
+            // and by content: different line endings are not a change worth restarting the engine.
+            val old = files.listText(name)
             if (old != text) {
                 val tmp = File(files.listsDir, "$name.tmp")
                 tmp.writeText(text)
                 tmp.renameTo(f)
-                changed = true
+                if (HostLists.parse(old).toSet() != HostLists.parse(text).toSet()) changed = true
             }
         }
         fetch(CfProxy.DOMAINS_URL)?.let { CfProxy.parseDownloaded(it) }?.let {

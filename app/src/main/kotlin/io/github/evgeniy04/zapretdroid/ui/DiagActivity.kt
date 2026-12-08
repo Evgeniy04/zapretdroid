@@ -162,9 +162,20 @@ class DiagActivity : Activity() {
         return String.format(java.util.Locale.US, "%.1f ТБ", v)
     }
 
+    /** The app is busy re-tuning or replacing the engine: a report made now would describe a moving target. */
+    private fun busy() = io.github.evgeniy04.zapretdroid.engine.Care.isRunning ||
+        io.github.evgeniy04.zapretdroid.engine.StrategyTester.isRunning || ZapretVpnService.reloading
+
     private fun runAll(ctx: android.content.Context) {
         val prefs = Prefs(ctx)
         val cm = ctx.getSystemService(ConnectivityManager::class.java)!!
+        if (busy()) {
+            line("Приложение сейчас само проверяет сеть — жду, пока закончит (до двух минут)…")
+            val until = android.os.SystemClock.elapsedRealtime() + 120_000
+            while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+            line(if (busy()) "Не дождался — отчёт может быть неточным." else "Готово, начинаю.")
+            line()
+        }
 
         // ---- environment ----
         val ver = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
@@ -301,12 +312,39 @@ class DiagActivity : Activity() {
 
         line()
         line("== Сайты через обход (byedpi) ==")
-        val port = engine?.socksPort ?: 0
+        // The engine may have been replaced while this report was being made (new strategy,
+        // another network): the check is about the one that is running now.
+        if (busy()) {
+            val until = android.os.SystemClock.elapsedRealtime() + 60_000
+            while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+        }
+        val now = Controller.engine
+        if (now !== engine) line("(пока шла проверка, движок был перезапущен: ${EngineFiles.describe(prefs)})")
+        val port = if (Controller.vpnUp) now?.socksPort ?: 0 else 0
         if (port <= 0) line("[-] обход не запущен")
         else {
-            val doh = engine?.doh
+            val doh = now?.doh
             val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-            for (r in Probe.checkAll(port, targets, 7000, resolve)) show(r.host, Res(r.ok, r.ms, ""))
+            fun stage(r: Probe.Result) = when (r.stage) {
+                "" -> ""
+                "DNS" -> "этап DNS: имя не получено"
+                "proxy" -> "этап byedpi: соединение не установлено"
+                "time" -> "нет результата"
+                else -> "этап ${r.stage}"
+            }
+            val first = Probe.checkAll(port, targets, 9000, resolve)
+            // The first connection to a site may take the engine a few tries; what matters is
+            // whether the site opens after that.
+            val again = first.filter { !it.ok }.map { it.host }
+            val second = if (again.isEmpty()) emptyMap() else Probe.checkAll(port, again, 9000, resolve).associateBy { it.host }
+            for (r in first) {
+                val s = second[r.host]
+                when {
+                    r.ok -> show(r.host, Res(true, r.ms, ""))
+                    s != null && s.ok -> show(r.host, Res(true, s.ms, "со второй попытки (первая: ${stage(r)})"))
+                    else -> show(r.host, Res(false, (s ?: r).ms, stage(s ?: r)))
+                }
+            }
         }
 
         // ---- log ----
