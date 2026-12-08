@@ -37,7 +37,18 @@ object StrategyTester {
     private val running = AtomicBoolean(false)
     val isRunning get() = running.get()
 
-    /** Blocking; returns null if a test is already running. */
+    /** Temporary byedpi instances alive right now (the tester's and the control check's). */
+    private val instances = java.util.concurrent.atomic.AtomicInteger()
+    val hasInstances get() = instances.get() > 0
+
+    /**
+     * Blocking; returns null if a test is already running.
+     *
+     * Two steps, to keep the number of connections to blocked sites small (a long burst of
+     * failing connections is itself something filtering equipment reacts to):
+     *  1. every strategy against three sites, a few at a time, until one opens all three;
+     *  2. the best three of them against the whole set - the chain is built from that.
+     */
     fun run(ctx: Context, progress: (String) -> Unit = {}): Report? {
         if (!running.compareAndSet(false, true)) return null
         try {
@@ -51,25 +62,39 @@ object StrategyTester {
             val addrs = resolveAll(prefs, targets)
             val resolve: (String) -> InetAddress? = { addrs[it] }
             val baseline = runOne(ctx, files, null, targets, resolve)
-            val items = ArrayList<Item>()
-            val all = Strategies.all
+
+            // Step 1. The strategies in use go first: if they still work, the search ends at once.
+            val current = EngineFiles.chain(prefs).map { it.id }
+            val head = (current + Strategies.defaultChain).distinct().mapNotNull { Strategies.byId(it) }
+            val all = head + Strategies.all.filter { it !in head }
+            val quick = ArrayList<Item>()
             val pool = Executors.newFixedThreadPool(PARALLEL) { r -> Thread(r, "tester").apply { isDaemon = true } }
             try {
                 var done = 0
                 for (batch in all.chunked(PARALLEL)) {
                     progress("Подбираю способ обхода: ${done + 1}–${done + batch.size} из ${all.size}…")
                     val fs = pool.invokeAll(
-                        batch.map { s -> Callable { runOne(ctx, files, s, targets, resolve) } },
+                        batch.map { s -> Callable { runOne(ctx, files, s, QUICK, resolve) } },
                         TIMEOUT_MS * 4L, TimeUnit.MILLISECONDS,
                     )
                     fs.forEachIndexed { i, f ->
-                        items += runCatching { f.get() }.getOrElse { failed(batch[i], targets.size) }
+                        quick += runCatching { f.get() }.getOrElse { failed(batch[i], QUICK.size) }
                     }
                     done += batch.size
                     // Nothing can beat a strategy that opens everything: no need to go on knocking.
-                    if (items.any { it.ok.size == targets.size }) break
+                    if (quick.any { it.ok.size == QUICK.size }) break
                 }
             } finally { pool.shutdownNow() }
+
+            // Step 2. The best ones against all sites, one after another.
+            val candidates = quick.filter { it.ok.isNotEmpty() }
+                .sortedWith(compareByDescending<Item> { it.ok.size }.thenBy { if (it.id in current) 0 else 1 }.thenBy { it.ms })
+                .take(3)
+            val items = ArrayList<Item>()
+            candidates.forEachIndexed { i, c ->
+                progress("Подбираю способ обхода: проверяю лучшие, ${i + 1} из ${candidates.size}…")
+                Strategies.byId(c.id)?.let { items += runOne(ctx, files, it, targets, resolve) }
+            }
             val sorted = items.sortedWith(compareByDescending<Item> { it.ok.size }.thenBy { it.ms })
             var chain = ChainPicker.pick(baseline.ok, sorted.map { ChainPicker.Score(it.id, it.ok, it.ms) })
             // The chain in use is replaced only by one that did better in this very test: a change
@@ -77,14 +102,12 @@ object StrategyTester {
             val byId = items.associateBy { it.id }
             fun cover(ids: List<String>) = ids.flatMap { byId[it]?.ok ?: emptySet() }.toSet().size
             fun first(ids: List<String>) = ids.firstOrNull()?.let { byId[it]?.ok?.size } ?: 0
-            val current = EngineFiles.chain(prefs).map { it.id }
             if (prefs.strategyMode == "auto" && chain.isNotEmpty() &&
                 (cover(chain) < cover(current) || (cover(chain) == cover(current) && first(chain) <= first(current)))
             ) chain = current
             // Only if the network did not change under the test: the result belongs to that network.
-            if (chain.isNotEmpty() && io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx) == netKey) {
-                prefs.setTestedChainFor(netKey, chain)
-            }
+            val sameNet = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx) == netKey
+            if (chain.isNotEmpty() && sameNet) prefs.setTestedChainFor(netKey, chain)
             prefs.lastTestAt = System.currentTimeMillis()
             val best = sorted.firstOrNull()
             prefs.lastTestSummary = buildString {
@@ -92,6 +115,14 @@ object StrategyTester {
                 if (best != null) append("; лучший способ: ${best.title} ${best.ok.size}/${best.total}")
                 if (chain.size > 1) append("; вместе: ${cover(chain)}/${baseline.total}")
             }
+            // The whole picture for the diagnostics report: verdicts only, no addresses.
+            if (sameNet) prefs.setTestDetailFor(netKey, buildString {
+                append(java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.US).format(java.util.Date()))
+                append(" без обхода ${baseline.ok.size}/${baseline.total}")
+                append("; на трёх сайтах: ").append(quick.joinToString(", ") { "${it.id} ${it.ok.size}/${it.total}" })
+                if (quick.size < all.size) append(" (остальные ${all.size - quick.size} не понадобились)")
+                append("; на всех: ").append(if (items.isEmpty()) "ничего не открылось" else items.joinToString(", ") { "${it.id} ${it.ok.size}/${it.total}" })
+            })
             AppLog.i("tester", "подбор завершён: ${prefs.lastTestSummary}")
             return Report(baseline, sorted, chain)
         } finally {
@@ -102,9 +133,11 @@ object StrategyTester {
     private fun failed(s: Strategy?, total: Int) =
         Item(s?.id ?: "none", s?.title ?: "Без обхода", emptySet(), total, Long.MAX_VALUE / 4)
 
-    private fun runOne(
-        ctx: Context, files: EngineFiles, s: Strategy?, targets: List<String>, resolve: (String) -> InetAddress?,
-    ): Item {
+    /** Opens [targets] through a byedpi of its own that knows only strategy [s] (none = no bypass). */
+    private fun probeWith(
+        ctx: Context, files: EngineFiles, s: Strategy?, targets: List<String>,
+        resolve: ((String) -> InetAddress?)?, timeoutMs: Int,
+    ): List<Probe.Result>? {
         val port = ByedpiProcess.freePort()
         val args = ByedpiConfig.build(
             ByedpiOptions(
@@ -114,18 +147,37 @@ object StrategyTester {
             )
         )
         val p = ByedpiProcess(ctx, port, { args }, tag = "tester")
+        instances.incrementAndGet()
         try {
-            if (!p.start()) return failed(s, targets.size)
-            val res = Probe.checkAll(port, targets, TIMEOUT_MS, resolve)
-            return Item(
-                s?.id ?: "none", s?.title ?: "Без обхода",
-                res.filter { it.ok }.map { it.host }.toSet(), targets.size,
-                res.filter { it.ok }.sumOf { it.ms } + res.count { !it.ok } * TIMEOUT_MS.toLong(),
-            )
+            if (!p.start()) return null
+            return Probe.checkAll(port, targets, timeoutMs, resolve)
         } finally {
             p.stop()
+            instances.decrementAndGet()
         }
     }
+
+    private fun runOne(
+        ctx: Context, files: EngineFiles, s: Strategy?, targets: List<String>, resolve: (String) -> InetAddress?,
+    ): Item {
+        val res = probeWith(ctx, files, s, targets, resolve, TIMEOUT_MS) ?: return failed(s, targets.size)
+        return Item(
+            s?.id ?: "none", s?.title ?: "Без обхода",
+            res.filter { it.ok }.map { it.host }.toSet(), targets.size,
+            res.filter { it.ok }.sumOf { it.ms } + res.count { !it.ok } * TIMEOUT_MS.toLong(),
+        )
+    }
+
+    /**
+     * The control check: [hosts] through a separate, just started byedpi that applies only
+     * strategy [s] to everything. The running engine remembers what happened to every address
+     * and chooses between several groups; this one has no memory and no choice. If a site opens
+     * here and not through the engine, the strategy is fine and the engine is not.
+     * Null if the temporary byedpi did not start.
+     */
+    fun control(
+        ctx: Context, s: Strategy, hosts: List<String>, resolve: ((String) -> InetAddress?)?, timeoutMs: Int = 7000,
+    ): List<Probe.Result>? = probeWith(ctx, EngineFiles(ctx), s, hosts, resolve, timeoutMs)
 
     /**
      * Addresses of the test sites, looked up once through the app's encrypted DNS (the network's
@@ -160,7 +212,7 @@ object StrategyTester {
         }
     }
 
-    private val QUICK = listOf("www.youtube.com", "discord.com", "i.ytimg.com")
+    val QUICK = listOf("www.youtube.com", "discord.com", "i.ytimg.com")
 
     /** Quick health check through the running engine. Returns (ok, total). */
     fun quickCheck(e: Engine): Pair<Int, Int> {

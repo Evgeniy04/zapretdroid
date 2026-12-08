@@ -20,6 +20,23 @@ object Care {
     val isRunning get() = running.get()
 
     private const val RETEST_EVERY_MS = 6 * 3600_000L
+    /** A fresh engine as a cure is tried not more often than this. */
+    private const val REPAIR_EVERY_MS = 10 * 60_000L
+    /** ... and much more rarely once it did not help. */
+    private const val REPAIR_BACKOFF_MS = 50 * 60_000L
+    @Volatile private var lastRepairAt = -REPAIR_EVERY_MS
+
+    /** Waits (up to 30 s) until engine [old] has been replaced by a running one. */
+    private fun waitForNewEngine(old: Engine): Boolean {
+        val until = android.os.SystemClock.elapsedRealtime() + 30_000
+        while (android.os.SystemClock.elapsedRealtime() < until &&
+            (Controller.engine === old || !Controller.vpnUp || io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService.reloading)
+        ) {
+            try { Thread.sleep(250) } catch (ex: InterruptedException) { Thread.currentThread().interrupt(); return false }
+        }
+        val now = Controller.engine
+        return now != null && now !== old && Controller.vpnUp && !io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService.reloading
+    }
 
     /** Blocking. [deep] = the user asked: re-tune even if things look fine. False if already running. */
     fun run(ctx: Context, deep: Boolean): Boolean {
@@ -36,11 +53,18 @@ object Care {
     /** [again] = a re-check after a re-tune may follow (once). */
     private fun check(ctx: Context, deep: Boolean, again: Boolean = true) {
         val prefs = Prefs(ctx)
-        if (!NetUtil.hasInternet(ctx)) { Health.net(Health.Net.NO_INTERNET); return }
+        if (!NetUtil.hasInternet(ctx)) { Health.net(Health.Net.NO_INTERNET); Health.checked(); return }
         val e = Controller.engine
         // While the engine is being replaced there is nothing to measure; the check that follows
         // every start comes soon enough.
         if (e == null || !Controller.vpnUp || io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService.reloading) return
+        // The engine was started on another network (the system has not told yet, or the news is
+        // on its way): everything below would measure the wrong thing. A fresh engine first.
+        if (e.onOtherNetwork()) {
+            Controller.onNetworkChanged()
+            if (again && waitForNewEngine(e)) check(ctx, deep, again = false)
+            return
+        }
         val key = NetUtil.networkKey(ctx)
         val auto = prefs.strategyMode == "auto"
         // A kind of network never tuned for (e.g. first time on mobile data): tune once right away.
@@ -73,6 +97,39 @@ object Care {
                 NetCheck.Kind.OK -> Health.net(Health.Net.OK)
             }
             AppLog.w("care", "проверка сайтов: $ok/$total — обход на этой сети работает не полностью")
+            // Is it the strategy that does not work here, or the engine that lost its way? The
+            // engine remembers what happened to every address and chooses between several groups
+            // of settings; a separate byedpi with the first strategy alone has neither memory nor
+            // choice. If the sites open there, a fresh engine is all that is needed - no new
+            // search, no dozens of test connections.
+            val first = if (EngineFiles.customArgs(prefs) == null) EngineFiles.chain(prefs).firstOrNull() else null
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (first != null && again && nowMs - lastRepairAt > REPAIR_EVERY_MS) {
+                Health.busy("Проверяю движок обхода…")
+                val doh = e.doh
+                val resolve: ((String) -> java.net.InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
+                val c = StrategyTester.control(ctx, first, StrategyTester.QUICK, resolve)
+                if (stale()) return
+                if (c != null) {
+                    val cok = c.count { it.ok }
+                    AppLog.i("care", "контроль: через движок $ok/$total, через отдельный byedpi с одним способом «${first.title}» $cok/${c.size}")
+                    if (cok * 3 >= c.size * 2) {
+                        lastRepairAt = nowMs
+                        AppLog.w("care", "способ обхода рабочий, а движок сайты не открывает — движок запускается заново")
+                        // What the engine said last, for the report: after the restart it is gone.
+                        e.byedpi?.lastLines()?.takeLast(6)?.forEach { AppLog.i("care", "byedpi до перезапуска: $it") }
+                        Health.busy("Перезапускаю движок обхода…")
+                        Controller.reloadDesync()
+                        if (waitForNewEngine(e)) {
+                            check(ctx, deep = false, again = false)
+                            // A fresh engine that does not open the sites either: restarting it
+                            // again and again would only keep cutting connections.
+                            if (!Health.sitesFine) lastRepairAt = nowMs + REPAIR_BACKOFF_MS
+                        }
+                        return
+                    }
+                }
+            }
         }
 
         if (deep) {
@@ -98,11 +155,7 @@ object Care {
                 // verdict shown to the user must be about what is running now.
                 Health.busy("Применяю новый способ обхода…")
                 Controller.reloadDesync()
-                val until = android.os.SystemClock.elapsedRealtime() + 30_000
-                while (android.os.SystemClock.elapsedRealtime() < until && (Controller.engine === e || !Controller.vpnUp)) {
-                    try { Thread.sleep(250) } catch (ex: InterruptedException) { Thread.currentThread().interrupt(); return }
-                }
-                if (Controller.engine !== e && Controller.vpnUp && again) check(ctx, deep = false, again = false)
+                if (waitForNewEngine(e) && again) check(ctx, deep = false, again = false)
                 return
             }
         }

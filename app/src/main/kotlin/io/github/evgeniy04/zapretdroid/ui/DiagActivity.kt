@@ -31,6 +31,7 @@ import io.github.evgeniy04.zapretdroid.core.tg.WsPool
 import io.github.evgeniy04.zapretdroid.engine.ByedpiProcess
 import io.github.evgeniy04.zapretdroid.engine.EngineFiles
 import io.github.evgeniy04.zapretdroid.engine.Health
+import io.github.evgeniy04.zapretdroid.engine.StrategyTester
 import io.github.evgeniy04.zapretdroid.safely
 import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 import io.github.evgeniy04.zapretdroid.vpn.TProxy
@@ -151,6 +152,47 @@ class DiagActivity : Activity() {
         show(name, r)
     }
 
+    private fun stage(r: Probe.Result) = when (r.stage) {
+        "" -> ""
+        "DNS" -> "этап DNS: имя не получено"
+        "proxy" -> "этап соединения: " + when (r.code) {
+            4 -> "адрес не ответил byedpi"
+            5 -> "адрес отказал в соединении"
+            3 -> "сеть недоступна"
+            -1 -> "byedpi не отвечает как SOCKS5"
+            0 -> "byedpi не ответил на запрос соединения"
+            else -> "byedpi не соединил (код ${r.code})"
+        }
+        "time" -> "нет результата"
+        else -> "этап ${r.stage}"
+    }
+
+    /**
+     * Opens [hosts] through the running engine and prints one line per site. The first
+     * connection to a site may take the engine a few tries; what matters is whether the site
+     * opens after that, so what failed is tried once more. Returns the sites that did not open.
+     */
+    private fun throughEngine(e: io.github.evgeniy04.zapretdroid.engine.Engine, port: Int, hosts: List<String>): List<String> {
+        val doh = e.doh
+        val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
+        val first = Probe.checkAll(port, hosts, 9000, resolve)
+        val again = first.filter { !it.ok }.map { it.host }
+        val second = if (again.isEmpty()) emptyMap() else Probe.checkAll(port, again, 9000, resolve).associateBy { it.host }
+        val failed = ArrayList<String>()
+        for (r in first) {
+            val s = second[r.host]
+            when {
+                r.ok -> show(r.host, Res(true, r.ms, ""))
+                s != null && s.ok -> show(r.host, Res(true, s.ms, "со второй попытки (первая: ${r.ms} мс, ${stage(r)})"))
+                else -> {
+                    failed += r.host
+                    show(r.host, Res(false, (s ?: r).ms, stage(s ?: r) + if (s != null) "; первая попытка: ${r.ms} мс, ${stage(r)}" else ""))
+                }
+            }
+        }
+        return failed
+    }
+
     private fun yn(b: Boolean) = if (b) "да" else "нет"
 
     private fun human(n: Long): String {
@@ -169,11 +211,23 @@ class DiagActivity : Activity() {
     private fun runAll(ctx: android.content.Context) {
         val prefs = Prefs(ctx)
         val cm = ctx.getSystemService(ConnectivityManager::class.java)!!
-        if (busy()) {
+        // A report describes a moving target while the app is still settling on this network:
+        // a new engine after a change of network, the self-check that follows every start, a
+        // search for a strategy.
+        Controller.engine?.let { e0 ->
+            if (e0.onOtherNetwork()) {
+                line("Сеть только что сменилась — жду, пока движок обхода запустится заново…")
+                Controller.onNetworkChanged()
+                val until = android.os.SystemClock.elapsedRealtime() + 30_000
+                while (Controller.engine === e0 && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+            }
+        }
+        fun settling() = busy() || (prefs.healthChecks && Controller.vpnUp && Controller.engine != null && Health.checkedAt == 0L)
+        if (settling()) {
             line("Приложение сейчас само проверяет сеть — жду, пока закончит (до двух минут)…")
             val until = android.os.SystemClock.elapsedRealtime() + 120_000
-            while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
-            line(if (busy()) "Не дождался — отчёт может быть неточным." else "Готово, начинаю.")
+            while (settling() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+            line(if (settling()) "Не дождался — отчёт может быть неточным." else "Готово, начинаю.")
             line()
         }
 
@@ -205,7 +259,12 @@ class DiagActivity : Activity() {
         line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; охват: ${prefs.scope}")
         line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
             "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}")
-        line("Самопроверка: сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, Telegram ${if (Health.tgChecked) Health.tgRoute ?: "нет пути" else "не проверялся"}")
+        val checkedAgo = if (Health.checkedAt == 0L) "ещё не закончена" else "${(System.currentTimeMillis() - Health.checkedAt) / 1000} с назад"
+        line("Самопроверка ($checkedAgo): сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, Telegram ${if (Health.tgChecked) Health.tgRoute ?: "нет пути" else "не проверялся"}")
+        for (k in listOf("wifi", "cell", "eth", "other")) {
+            val d = prefs.testDetailFor(k)
+            if (d.isNotEmpty()) line("Подбор ($k): $d")
+        }
         val pm = ctx.getSystemService(PowerManager::class.java)!!
         val notif = Build.VERSION.SDK_INT < 33 || ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         line("Без ограничений батареи: ${yn(pm.isIgnoringBatteryOptimizations(ctx.packageName))}; уведомления: ${yn(notif)}")
@@ -219,7 +278,9 @@ class DiagActivity : Activity() {
         } else {
             val by = engine.byedpi
             line("${if (by?.isAlive == true) "[+]" else "[-]"} byedpi: процесс ${if (by?.isAlive == true) "работает" else "не работает"}, " +
-                "порт ${if (by != null && ByedpiProcess.portBusy(by.port)) "открыт" else "закрыт"}")
+                "порт ${if (by != null && ByedpiProcess.portBusy(by.port)) "открыт" else "закрыт"}, " +
+                "запущен ${(android.os.SystemClock.elapsedRealtime() - engine.startedAt) / 1000} с назад для сети «${EngineFiles.netKey}»" +
+                if (engine.onOtherNetwork()) " — [-] а телефон уже в другой сети" else "")
             val stats = runCatching { TProxy.TProxyGetStats() }.getOrNull()
             line("${if (ZapretVpnService.tunnelHealthy()) "[+]" else "[-]"} туннель: ${if (ZapretVpnService.tunnelHealthy()) "работает" else "не работает"}" +
                 (if (stats != null && stats.size >= 4) ", пакетов ↑ ${stats[0]} ↓ ${stats[2]}, данных ↑ ${human(stats[1])} ↓ ${human(stats[3])}" else ""))
@@ -227,6 +288,44 @@ class DiagActivity : Activity() {
             engine.bridge?.let { b ->
                 line("    Telegram: подключений ${b.connectionsTotal.get()}, WebSocket ${b.connectionsWs.get()}, " +
                     "резерв ${b.connectionsFallback.get()}, напрямую ${b.connectionsPassthrough.get()}, ↑ ${human(b.bytesUp.get())} ↓ ${human(b.bytesDown.get())}")
+            }
+        }
+
+        // ---- blocked services through the bypass ----
+        // First of all, before anything in this report touches the blocked sites without a bypass.
+        line()
+        line("== Сайты через обход (byedpi) ==")
+        val targets = Probe.DEFAULT_TARGETS + Probe.EXTRA_TARGETS
+        // The engine may have been replaced while this report was being made (new strategy,
+        // another network): the check is about the one that is running now.
+        if (busy()) {
+            val until = android.os.SystemClock.elapsedRealtime() + 60_000
+            while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+        }
+        val now = Controller.engine
+        if (now !== engine) line("(пока шла проверка, движок был перезапущен: ${EngineFiles.describe(prefs)})")
+        val port = if (Controller.vpnUp) now?.socksPort ?: 0 else 0
+        if (port <= 0 || now == null) line("[-] обход не запущен")
+        else {
+            val failed = throughEngine(now, port, targets)
+            // What did not open: is it the strategy or the running engine? The same sites through
+            // a separate byedpi that knows only the first strategy and remembers nothing.
+            val first = if (EngineFiles.customArgs(prefs) == null) EngineFiles.chain(prefs).firstOrNull() else null
+            if (failed.isNotEmpty() && first != null) {
+                line("-- контроль: те же сайты через отдельный, только что запущенный byedpi с одним способом «${first.title}» --")
+                val doh = now.doh
+                val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
+                val c = StrategyTester.control(ctx, first, failed, resolve, 9000)
+                if (c == null) line("[-] отдельный byedpi не запустился")
+                else {
+                    for (r in c) show(r.host, Res(r.ok, r.ms, if (r.ok) "" else stage(r)))
+                    val opened = c.count { it.ok }
+                    line(when {
+                        opened == 0 -> "Вывод: сейчас эти сайты не открывает и сам способ — дело не в движке."
+                        opened == c.size -> "Вывод: способ рабочий, а запущенный движок эти сайты не открыл — дело в движке."
+                        else -> "Вывод: часть сайтов ($opened из ${c.size}) открывается отдельным byedpi и не открывается движком."
+                    })
+                }
             }
         }
 
@@ -296,7 +395,6 @@ class DiagActivity : Activity() {
         // ---- blocked services ----
         line()
         line("== Сайты без обхода ==")
-        val targets = Probe.DEFAULT_TARGETS + Probe.EXTRA_TARGETS
         val pool = Executors.newFixedThreadPool(targets.size)
         try {
             val fs = pool.invokeAll(targets.map { h ->
@@ -311,48 +409,23 @@ class DiagActivity : Activity() {
         } finally { pool.shutdownNow() }
 
         line()
-        line("== Сайты через обход (byedpi) ==")
-        // The engine may have been replaced while this report was being made (new strategy,
-        // another network): the check is about the one that is running now.
-        if (busy()) {
-            val until = android.os.SystemClock.elapsedRealtime() + 60_000
-            while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
-        }
-        val now = Controller.engine
-        if (now !== engine) line("(пока шла проверка, движок был перезапущен: ${EngineFiles.describe(prefs)})")
-        val port = if (Controller.vpnUp) now?.socksPort ?: 0 else 0
-        if (port <= 0) line("[-] обход не запущен")
+        line("== Обход ещё раз, после проверки «без обхода» ==")
+        // The same sites were just asked for without any bypass, name in clear. If the bypass
+        // opened them before that and does not now, the network remembers such attempts.
+        val later = Controller.engine
+        val laterPort = if (Controller.vpnUp) later?.socksPort ?: 0 else 0
+        if (laterPort <= 0) line("[-] обход не запущен")
         else {
-            val doh = now?.doh
-            val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-            fun stage(r: Probe.Result) = when (r.stage) {
-                "" -> ""
-                "DNS" -> "этап DNS: имя не получено"
-                "proxy" -> "этап byedpi: соединение не установлено"
-                "time" -> "нет результата"
-                else -> "этап ${r.stage}"
-            }
-            val first = Probe.checkAll(port, targets, 9000, resolve)
-            // The first connection to a site may take the engine a few tries; what matters is
-            // whether the site opens after that.
-            val again = first.filter { !it.ok }.map { it.host }
-            val second = if (again.isEmpty()) emptyMap() else Probe.checkAll(port, again, 9000, resolve).associateBy { it.host }
-            for (r in first) {
-                val s = second[r.host]
-                when {
-                    r.ok -> show(r.host, Res(true, r.ms, ""))
-                    s != null && s.ok -> show(r.host, Res(true, s.ms, "со второй попытки (первая: ${stage(r)})"))
-                    else -> show(r.host, Res(false, (s ?: r).ms, stage(s ?: r)))
-                }
-            }
+            if (later !== engine) line("(движок за время проверки был запущен заново)")
+            throughEngine(later!!, laterPort, StrategyTester.QUICK)
         }
 
         // ---- log ----
         line()
         line("== Журнал (последние события) ==")
         line(AppLog.dump().lines().takeLast(40).joinToString("\n").ifEmpty { "(пусто)" })
-        val by = engine?.byedpi?.lastLines().orEmpty()
-        if (by.isNotEmpty()) { line("-- byedpi --"); line(by.joinToString("\n")) }
+        val by = Controller.engine?.byedpi?.lastLines().orEmpty()
+        if (by.isNotEmpty()) { line("-- byedpi (последние сообщения движка, который работает сейчас) --"); line(by.joinToString("\n")) }
         line()
         line("Готово.")
     }

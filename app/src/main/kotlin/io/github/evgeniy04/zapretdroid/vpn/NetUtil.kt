@@ -76,6 +76,9 @@ object NetUtil {
         }
     } catch (e: Exception) { false }
 
+    /** The network this app's own connections use (the app is excluded from its own VPN). */
+    fun activeNetwork(ctx: Context): android.net.Network? = try { cm(ctx).activeNetwork } catch (e: Exception) { null }
+
     /** Coarse key of the current network kind, used to rate-limit automatic re-tests. */
     fun networkKey(ctx: Context): String {
         val cm = cm(ctx)

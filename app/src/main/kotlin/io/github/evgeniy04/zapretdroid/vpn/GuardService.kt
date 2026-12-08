@@ -89,7 +89,16 @@ class GuardService : Service() {
             val serviceUp = ZapretVpnService.tunnelUp
             // The tunnel is only as alive as the engine behind it.
             val engineUp = Controller.engine?.byedpi?.isAlive != false
-            if (serviceUp && engineUp && ZapretVpnService.tunnelHealthy()) { bad = 0; return }
+            if (serviceUp && engineUp && ZapretVpnService.tunnelHealthy()) {
+                bad = 0
+                // The system does not always tell about a new network in time (or at all): the
+                // engine remembers which one it was started on.
+                if (Controller.engine?.onOtherNetwork() == true) {
+                    handler.removeCallbacks(netChanged)
+                    handler.post(netChanged)
+                }
+                return
+            }
             // Two bad looks in a row, so a restart that is in progress is not mistaken for a failure.
             if (++bad < 2) return
             bad = 0

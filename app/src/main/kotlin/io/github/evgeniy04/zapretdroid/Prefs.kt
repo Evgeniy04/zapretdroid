@@ -35,6 +35,9 @@ class Prefs(ctx: Context) {
     fun setTestedChainFor(netKey: String, v: List<String>) = put { putString("testedChain_$netKey", v.joinToString(",")) }
     var lastTestAt: Long get() = p.getLong("lastTestAt", 0); set(v) = put { putLong("lastTestAt", v) }
     var lastTestSummary: String get() = s("lastTestSummary", ""); set(v) = put { putString("lastTestSummary", v) }
+    /** What the last automatic search found on a kind of network, strategy by strategy (for the diagnostics report). */
+    fun testDetailFor(netKey: String): String = s("testDetail_$netKey", "")
+    fun setTestDetailFor(netKey: String, v: String) = put { putString("testDetail_$netKey", v) }
     fun lastAutoTestAt(netKey: String) = p.getLong("autoTest_$netKey", 0)
     fun setLastAutoTestAt(netKey: String, t: Long) = put { putLong("autoTest_$netKey", t) }
 

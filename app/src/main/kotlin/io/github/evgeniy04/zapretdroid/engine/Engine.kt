@@ -25,6 +25,9 @@ class Engine(private val ctx: Context) {
     var byedpi: ByedpiProcess? = null; private set
     val socksPort: Int get() = byedpi?.port ?: 0
     @Volatile private var v6Usable = false
+    /** The network this engine was started on, and when (elapsed realtime). */
+    @Volatile private var network: android.net.Network? = null
+    @Volatile var startedAt = 0L; private set
     var doh: io.github.evgeniy04.zapretdroid.core.net.DohServer? = null; private set
 
     /** Only our own process (byedpi is our child, same UID) may use the Telegram SOCKS port. */
@@ -53,18 +56,22 @@ class Engine(private val ctx: Context) {
     @Synchronized
     fun start(): Boolean {
         stop()
-        if (!StrategyTester.isRunning) ByedpiProcess.killStale()
+        if (!StrategyTester.isRunning && !StrategyTester.hasInstances) ByedpiProcess.killStale()
         EngineFiles.netKey = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
         Health.reset()
         // What was learnt about the routes to Telegram stays valid for a new engine on the same
         // network a moment later (new settings, a new strategy); on another network it does not.
         val net = EngineFiles.netKey
         val now = android.os.SystemClock.elapsedRealtime()
-        if (net != lastNet || now - lastStopAt > 600_000) {
+        val nw = io.github.evgeniy04.zapretdroid.vpn.NetUtil.activeNetwork(ctx)
+        if (net != lastNet || nw != lastNetwork || now - lastStopAt > 600_000) {
             CfProxy.reset()
             io.github.evgeniy04.zapretdroid.core.tg.WsPool.forgetNetwork()
         }
         lastNet = net
+        lastNetwork = nw
+        network = nw
+        startedAt = now
         files.prepare(prefs)
         v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
@@ -137,26 +144,37 @@ class Engine(private val ctx: Context) {
         )
     )
 
+    /** True if the device is now on another network than the one this engine was started on. */
+    fun onOtherNetwork(): Boolean {
+        val now = io.github.evgeniy04.zapretdroid.vpn.NetUtil.activeNetwork(ctx) ?: return false
+        return now != network
+    }
+
     /** Runs on a background thread: closing sockets and probing must stay off the main thread. */
     fun onNetworkChanged() {
         Thread({ safely("bg") {
-            Health.reset()
-            doh?.let { it.resetCooldown(); it.warmUp() }
-            CfProxy.reset()
-            bridge?.let { it.pool.reset(); it.pool.warmup() }
-            val v6 = computeV6()
-            // Another kind of network (Wi-Fi <-> mobile) may need other strategies.
-            val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
-            val oldChain = EngineFiles.chain(prefs)
-            if (key != "none") EngineFiles.netKey = key
-            val chainChanged = EngineFiles.customArgs(prefs) == null && EngineFiles.chain(prefs) != oldChain
-            if ((v6 != v6Usable || chainChanged) && byedpi != null) {
-                if (chainChanged) AppLog.i("engine", "сеть сменилась: ${EngineFiles.describe(prefs)}")
-                // byedpi takes its settings at start; it is never restarted on the same port.
-                io.github.evgeniy04.zapretdroid.Controller.reloadDesync()
+            if (byedpi == null) return@safely
+            if (!onOtherNetwork()) {
+                // The network the engine was started on: nothing it has learnt is out of date.
+                if (computeV6() != v6Usable) io.github.evgeniy04.zapretdroid.Controller.reloadDesync()
+                return@safely
             }
+            // Another network: another provider, other filtering, another address of our own.
+            // Everything this engine has learnt (which strategy suits which address, which route
+            // to Telegram works) belongs to the old network, and the connections it holds are
+            // dead. A fresh engine is started behind the open tunnel; it takes the strategies
+            // remembered for the new kind of network.
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - switchAskedAt < 20_000) return@safely
+            switchAskedAt = now
+            val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
+            AppLog.i("engine", "сеть сменилась (${EngineFiles.netKey} → $key) — движок запускается заново")
+            Health.reset()
+            io.github.evgeniy04.zapretdroid.Controller.reloadDesync()
         } }, "net-switch").apply { isDaemon = true; start() }
     }
+    /** When a fresh engine was last asked for because of a new network (elapsed realtime). */
+    @Volatile private var switchAskedAt = -60_000L
 
     @Synchronized
     fun stop() {
@@ -173,6 +191,7 @@ class Engine(private val ctx: Context) {
 
     companion object {
         @Volatile private var lastNet = ""
+        @Volatile private var lastNetwork: android.net.Network? = null
         @Volatile private var lastStopAt = 0L
     }
 }

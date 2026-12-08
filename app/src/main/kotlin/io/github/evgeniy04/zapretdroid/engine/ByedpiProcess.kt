@@ -63,9 +63,13 @@ class ByedpiProcess(
         proc = p
         Thread({ safely("bg") {
             try {
+                // The time of every line: without it the last lines cannot be matched with the
+                // events in the app's journal.
+                val clock = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 p.inputStream.bufferedReader().forEachLine { l ->
+                    val line = clock.format(java.util.Date()) + " " + Mask.apply(l.take(300))
                     synchronized(lines) {
-                        lines.addLast(Mask.apply(l.take(300)))
+                        lines.addLast(line)
                         while (lines.size > 20) lines.removeFirst()
                     }
                 }

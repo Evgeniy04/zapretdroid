@@ -189,7 +189,9 @@ class DohServer(
                     viaPlain.incrementAndGet()
                     lastPlainAt = System.currentTimeMillis()
                     val t = System.currentTimeMillis()
-                    if (t - lastWarn > 600_000) {
+                    // An instance without encrypted endpoints is a plain resolver by design
+                    // (the diagnostics use one): nothing to warn about.
+                    if (endpoints.isNotEmpty() && t - lastWarn > 600_000) {
                         lastWarn = t
                         Log.w(TAG, "DoH недоступен, используется обычный DNS")
                     }

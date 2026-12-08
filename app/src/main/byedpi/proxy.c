@@ -1111,7 +1111,11 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
         case ECONNREFUSED:
         case ETIMEDOUT:
         case EHOSTUNREACH:
-            if (on_connerr(pool, val) == 0) {
+            /* zapretdroid: an address that does not answer is reported to the client at once.
+             * Upstream walks the other groups here and remembers the outcome for the address;
+             * desync acts after the connection is made, so that only costs time and leaves a
+             * wrong memory behind (one lost SYN on a mobile network is enough). */
+            if (0 && on_connerr(pool, val) == 0) {
                 return 0;
             }
         }
