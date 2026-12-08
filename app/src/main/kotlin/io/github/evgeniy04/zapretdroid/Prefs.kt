@@ -2,6 +2,10 @@ package io.github.evgeniy04.zapretdroid
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_SMART
+import io.github.evgeniy04.zapretdroid.core.net.DohServer
 import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 
 /** All persistent settings. Stored only in the app's private SharedPreferences. */
@@ -25,9 +29,6 @@ class Prefs(ctx: Context) {
     /** "auto", a strategy id, or "custom". */
     var strategyMode: String get() = s("strategyMode", "auto"); set(v) = put { putString("strategyMode", v) }
     var customArgs: String get() = s("customArgs", ""); set(v) = put { putString("customArgs", v) }
-    var testedChain: List<String>
-        get() = s("testedChain", "").split(',').filter { it.isNotBlank() }
-        set(v) = put { putString("testedChain", v.joinToString(",")) }
     /** Strategies found by the tester for a kind of network ("wifi", "cell" ...). */
     fun testedChainFor(netKey: String): List<String> =
         s("testedChain_$netKey", "").split(',').filter { it.isNotBlank() }
@@ -39,21 +40,37 @@ class Prefs(ctx: Context) {
 
     var quicFake: Boolean get() = b("quicFake", true); set(v) = put { putBoolean("quicFake", v) }
     var discordVoice: Boolean get() = b("discordVoice", true); set(v) = put { putBoolean("discordVoice", v) }
-    var allHosts: Boolean get() = b("allHosts", false); set(v) = put { putBoolean("allHosts", v) }
+    /**
+     * Which sites get the bypass: "smart" (the lists at once, any other site as soon as it turns
+     * out to be blocked), "list" (only the lists) or "all" (every site at once).
+     */
+    var scope: String
+        get() = s("scope", if (b("allHosts", false)) SCOPE_ALL else SCOPE_SMART)
+            .let { if (it == SCOPE_LIST || it == SCOPE_ALL) it else SCOPE_SMART }
+        set(v) = put { putString("scope", v) }
 
     var dnsServers: String get() = s("dns", "8.8.8.8, 8.8.4.4"); set(v) = put { putString("dns", v) }
     var dohEnabled: Boolean get() = b("doh", true); set(v) = put { putBoolean("doh", v) }
     /** When every DoH endpoint is unreachable, fall back to plain DNS instead of failing. */
     var dnsPlainFallback: Boolean get() = b("dnsPlainFallback", true); set(v) = put { putBoolean("dnsPlainFallback", v) }
     var dohEndpoints: String
-        get() = s("dohUrls", io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS.joinToString(", "))
+        get() {
+            val def = DohServer.DEFAULT_ENDPOINTS.joinToString(", ")
+            // A saved copy of an older default list is not the user's choice: follow the new defaults.
+            return s("dohUrls", def).let { if (it.isBlank() || it in DohServer.LEGACY_DEFAULTS) def else it }
+        }
         set(v) = put { putString("dohUrls", v) }
-    /** "auto" or "off". */
-    var ipv6Mode: String get() = s("ipv6", "auto"); set(v) = put { putString("ipv6", v) }
+    /**
+     * "auto" (use IPv6 when the network has it) or "off". Off by default, like the tools this app
+     * is built on: blocking equipment handles IPv6 differently and bypass over it is unreliable.
+     */
+    var ipv6Mode: String get() = s("ipv6v2", "off"); set(v) = put { putString("ipv6v2", v) }
 
     var tgEnabled: Boolean get() = b("tgEnabled", true); set(v) = put { putBoolean("tgEnabled", v) }
     var tgDcRedirects: String get() = s("tgDc", DEFAULT_DC); set(v) = put { putString("tgDc", v) }
     var cfProxy: Boolean get() = b("cfProxy", true); set(v) = put { putBoolean("cfProxy", v) }
+    /** The Cloudflare fallback may use plain WebSocket (port 80) when TLS does not get through. */
+    var cfAllowPlain: Boolean get() = b("cfAllowPlain", true); set(v) = put { putBoolean("cfAllowPlain", v) }
     var mtprotoEnabled: Boolean get() = b("mtproto", false); set(v) = put { putBoolean("mtproto", v) }
     var mtprotoPort: Int get() = p.getInt("mtprotoPort", 1443); set(v) = put { putInt("mtprotoPort", v) }
     val mtprotoSecret: String

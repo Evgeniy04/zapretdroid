@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import io.github.evgeniy04.zapretdroid.AppLog
@@ -21,6 +20,7 @@ import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.Probe
 import io.github.evgeniy04.zapretdroid.core.net.DohServer
 import io.github.evgeniy04.zapretdroid.core.net.Net
+import io.github.evgeniy04.zapretdroid.core.net.NetCheck
 import io.github.evgeniy04.zapretdroid.core.net.closeQuietly
 import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
 import io.github.evgeniy04.zapretdroid.core.tg.RawWebSocket
@@ -29,6 +29,7 @@ import io.github.evgeniy04.zapretdroid.core.tg.WsHandshakeException
 import io.github.evgeniy04.zapretdroid.core.tg.WsPool
 import io.github.evgeniy04.zapretdroid.engine.ByedpiProcess
 import io.github.evgeniy04.zapretdroid.engine.EngineFiles
+import io.github.evgeniy04.zapretdroid.engine.Health
 import io.github.evgeniy04.zapretdroid.safely
 import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 import io.github.evgeniy04.zapretdroid.vpn.TProxy
@@ -51,25 +52,25 @@ class DiagActivity : Activity() {
     private val report = StringBuilder()
     private val running = AtomicBoolean(false)
     private lateinit var tv: TextView
-    private lateinit var runBtn: Button
+    private lateinit var runBtn: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "Диагностика"
-        val col = Ui.screen(this)
-        col.addView(Ui.text(this,
+        val col = Ui.screen(this, "Диагностика")
+        col.addView(Ui.hint(this,
             "Проверка занимает около минуты. Запускайте её в той сети, где есть проблема, при включённом обходе. " +
                 "Отчёт никуда не отправляется: его можно скопировать и переслать самостоятельно. " +
-                "В нём нет ваших адресов и истории — только результаты обращения к тестовым адресам.", 12f))
+                "В нём нет ваших адресов и истории — только результаты обращения к тестовым адресам."))
         runBtn = Ui.button(this, "Запустить проверку") { start() }
         col.addView(runBtn)
-        col.addView(Ui.button(this, "Скопировать отчёт") {
+        col.addView(Ui.softButton(this, "Скопировать отчёт") {
             val text = synchronized(report) { report.toString() }
             getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText("zapretdroid", text))
             Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
         })
-        tv = Ui.text(this, "", 12f).apply { typeface = android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
-        col.addView(tv)
+        col.addView(Ui.spacer(this, 12))
+        tv = Ui.mono(this)
+        col.addView(Ui.card(this).apply { addView(tv) })
     }
 
     private fun line(s: String = "") {
@@ -80,12 +81,13 @@ class DiagActivity : Activity() {
     private fun start() {
         if (!running.compareAndSet(false, true)) return
         runBtn.isEnabled = false
+        runBtn.alpha = 0.5f
         synchronized(report) { report.setLength(0) }
         val app = applicationContext
         Thread({
             safely("diag") { runAll(app) }
             running.set(false)
-            handler.post { runBtn.isEnabled = true }
+            handler.post { runBtn.isEnabled = true; runBtn.alpha = 1f }
         }, "diag").apply { isDaemon = true; start() }
     }
 
@@ -187,9 +189,10 @@ class DiagActivity : Activity() {
             }
             line("Другой VPN: $kind")
         }
-        line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; все сайты: ${yn(prefs.allHosts)}")
+        line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; охват: ${prefs.scope}")
         line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
-            "резерв CF: ${yn(prefs.cfProxy)}; QUIC: ${yn(prefs.quicFake)}")
+            "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}")
+        line("Самопроверка: сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, Telegram ${if (Health.tgChecked) Health.tgRoute ?: "нет пути" else "не проверялся"}")
         val pm = ctx.getSystemService(PowerManager::class.java)!!
         val notif = Build.VERSION.SDK_INT < 33 || ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         line("Без ограничений батареи: ${yn(pm.isIgnoringBatteryOptimizations(ctx.packageName))}; уведомления: ${yn(notif)}")
@@ -213,6 +216,17 @@ class DiagActivity : Activity() {
                     "резерв ${b.connectionsFallback.get()}, напрямую ${b.connectionsPassthrough.get()}, ↑ ${human(b.bytesUp.get())} ↓ ${human(b.bytesDown.get())}")
             }
         }
+
+        // ---- kind of network ----
+        line()
+        line("== Тип сети ==")
+        val nc = NetCheck.classify()
+        line(when (nc.kind) {
+            NetCheck.Kind.OK -> "[+] обычная сеть: зарубежные сайты отвечают (${nc.foreignOk}/${NetCheck.FOREIGN.size}), российские ${nc.domesticOk}/${NetCheck.DOMESTIC.size}"
+            NetCheck.Kind.WHITELIST -> "[-] похоже на «белый список»: российские сайты отвечают (${nc.domesticOk}/${NetCheck.DOMESTIC.size}), " +
+                "зарубежные — ни один (0/${NetCheck.FOREIGN.size}). Обход с телефона в таком режиме невозможен"
+            NetCheck.Kind.NO_INTERNET -> "[-] не отвечает ни один сайт: интернета нет"
+        })
 
         // ---- plain connectivity ----
         line()
@@ -249,15 +263,21 @@ class DiagActivity : Activity() {
         check("WebSocket (с подменой SNI)") {
             RawWebSocket.connect(wsIp, "kws2.web.telegram.org", sni = WsPool.FRONTING_SNI, timeoutMs = 6000).close(); ""
         }
-        check("резерв через Cloudflare") {
-            val ws = CfProxy.connect(2, false) ?: throw java.io.IOException("ни один домен не ответил")
-            ws.close(); ""
+        check("резерв через Cloudflare (TLS, порт 443)") {
+            val c = CfProxy.connect(2, allowPlain = false) ?: throw java.io.IOException("ни один домен не ответил")
+            c.ws.close(); ""
         }
+        check("резерв через Cloudflare (порт 80)") {
+            val c = CfProxy.connect(2, allowPlain = true, plainOnly = true) ?: throw java.io.IOException("ни один домен не ответил")
+            c.ws.close(); ""
+        }
+        // The probes above taught the balancer about this network only by accident: start clean.
+        CfProxy.reset()
 
         // ---- blocked services ----
         line()
         line("== Сайты без обхода ==")
-        val targets = Probe.DEFAULT_TARGETS
+        val targets = Probe.DEFAULT_TARGETS + Probe.EXTRA_TARGETS
         val pool = Executors.newFixedThreadPool(targets.size)
         try {
             val fs = pool.invokeAll(targets.map { h ->
@@ -275,7 +295,11 @@ class DiagActivity : Activity() {
         line("== Сайты через обход (byedpi) ==")
         val port = engine?.socksPort ?: 0
         if (port <= 0) line("[-] обход не запущен")
-        else for (r in Probe.checkAll(port, targets, 7000)) show(r.host, Res(r.ok, r.ms, ""))
+        else {
+            val doh = engine?.doh
+            val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
+            for (r in Probe.checkAll(port, targets, 7000, resolve)) show(r.host, Res(r.ok, r.ms, ""))
+        }
 
         // ---- log ----
         line()

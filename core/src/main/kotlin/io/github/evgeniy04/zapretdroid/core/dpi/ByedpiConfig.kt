@@ -13,7 +13,9 @@ package io.github.evgeniy04.zapretdroid.core.dpi
  *  5. "Domain TLS/HTTP" hosts from list-general/list-google/user -> TCP desync strategy,
  *     with automatic fallback to the next strategies when a connection is reset,
  *     times out or the TLS handshake fails (byedpi --auto=torst,ssl_err).
- *  6. Everything else -> untouched.
+ *  6. In the "smart" scope: any other TLS/HTTP host goes out untouched first and gets the
+ *     same strategies as soon as it shows the same signs of blocking.
+ *  7. Everything else -> untouched.
  */
 data class ByedpiOptions(
     val listenPort: Int,
@@ -29,14 +31,24 @@ data class ByedpiOptions(
     val stunFakeFile: String? = null,
     /** Free-form args from advanced settings; replace the TCP strategy entirely. */
     val customTcpArgs: List<String>? = null,
-    /** Desync everything (not only listed hosts), like zapret's "IPSet Filter: any". */
-    val allHosts: Boolean = false,
+    /**
+     * Which hosts get the desync:
+     *  - [SCOPE_LIST]: only the listed ones;
+     *  - [SCOPE_SMART]: listed ones at once, any other host as soon as a plain connection to it
+     *    fails the way blocking looks (timeout, reset, broken TLS answer);
+     *  - [SCOPE_ALL]: every host at once (zapret's "IPSet Filter: any").
+     */
+    val scope: String = SCOPE_LIST,
     val maxConn: Int = 1024,
     /** Refuse IPv6 destinations (apps then fall back to IPv4 inside the tunnel). */
     val ipv4Only: Boolean = false,
     /** The tunnel's virtual DNS address (served over UDP by the in-app resolver), if any. */
     val virtualDns: String? = null,
 )
+
+const val SCOPE_LIST = "list"
+const val SCOPE_SMART = "smart"
+const val SCOPE_ALL = "all"
 
 object ByedpiConfig {
     fun build(o: ByedpiOptions): List<String> {
@@ -50,7 +62,7 @@ object ByedpiConfig {
         // TCP timeout used by the "torst" trigger to detect blocking. ":1" lifts it as soon as the
         // server has sent something, so a short radio outage does not kill established connections
         // (together with the build-time edit that keeps byedpi from re-arming it, see UPDATING.md).
-        a += listOf("--tcp-timeout", "5:1")
+        a += listOf("--tcp-timeout", "3:1")
 
         var first = true
         fun group(detect: String = "none") {
@@ -85,18 +97,34 @@ object ByedpiConfig {
         }
 
         val tcpGroups: List<List<String>> = if (o.customTcpArgs != null) listOf(o.customTcpArgs) else o.chain.map { it.args }
-        tcpGroups.forEachIndexed { i, args ->
-            group(if (i == 0) "none" else "torst,ssl_err")
+        // How byedpi walks the groups: a connection takes the first unconditional group whose
+        // filters match; when blocking is detected, only *conditional* (--auto) groups after it
+        // are tried. So every unconditional group is followed directly by its own fallbacks.
+        fun tcpGroup(args: List<String>, detect: String, hosts: Boolean) {
+            group(detect)
             a += listOf("--proto", "tls,http")
-            if (!o.allHosts) a += listOf("--hosts", o.hostsFile)
+            if (hosts) a += listOf("--hosts", o.hostsFile)
             // Remember which group worked for an address for 28 h (per-group option in byedpi).
             a += listOf("--cache-ttl", "100800")
             a += args
+        }
+        val listed = o.scope != SCOPE_ALL
+        // 1) hosts from the lists (or every host in SCOPE_ALL): desync at once, with fallbacks.
+        tcpGroups.forEachIndexed { i, args -> tcpGroup(args, if (i == 0) "none" else DETECT, hosts = listed) }
+        if (o.scope == SCOPE_SMART && tcpGroups.isNotEmpty()) {
+            // 2) any other host: plain first ...
+            group()
+            a += listOf("--proto", "tls,http")
+            // ... and the same strategies as soon as it looks blocked.
+            for (args in tcpGroups) tcpGroup(args, DETECT, hosts = false)
         }
         // default group: no desync
         group()
         return a
     }
+
+    /** Signs of blocking that make byedpi try the next group: timeout/reset and a broken TLS answer. */
+    private const val DETECT = "torst,ssl_err"
 
     class Sanitized(val kept: List<String>, val rejected: List<String>)
 

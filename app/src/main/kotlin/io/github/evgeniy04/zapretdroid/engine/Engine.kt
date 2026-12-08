@@ -46,7 +46,7 @@ class Engine(private val ctx: Context) {
 
     fun tgConfig(): TgConfig {
         val dc = TgConfig.parseDcRedirects(prefs.tgDcRedirects)
-        return TgConfig(dcRedirects = dc, cfProxyEnabled = prefs.cfProxy)
+        return TgConfig(dcRedirects = dc, cfProxyEnabled = prefs.cfProxy, cfAllowPlain = prefs.cfAllowPlain)
     }
 
     @Synchronized
@@ -54,6 +54,8 @@ class Engine(private val ctx: Context) {
         stop()
         if (!StrategyTester.isRunning) ByedpiProcess.killStale()
         EngineFiles.netKey = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
+        Health.reset()
+        CfProxy.reset()
         files.prepare(prefs)
         v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
@@ -79,9 +81,10 @@ class Engine(private val ctx: Context) {
                 .ifEmpty { io.github.evgeniy04.zapretdroid.core.net.DohServer.DEFAULT_ENDPOINTS }
             // Plain DNS is used only when every DoH endpoint is unreachable, and only if allowed.
             val fallback = if (!prefs.dnsPlainFallback) emptyList()
-            else prefs.dnsServers.split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+            else EngineFiles.plainDns(prefs)
             doh = runCatching { io.github.evgeniy04.zapretdroid.core.net.DohServer(eps, fallback).start() }
                 .onFailure { AppLog.e("engine", "не удалось запустить DoH") }.getOrNull()
+            doh?.warmUp()
         }
         // The app's own name lookups (Cloudflare fallback domains for Telegram) use the same
         // encrypted resolver instead of the network's DNS.
@@ -119,7 +122,7 @@ class Engine(private val ctx: Context) {
             discordVoice = prefs.discordVoice,
             stunFakeFile = files.stun.absolutePath.takeIf { files.stun.exists() },
             customTcpArgs = EngineFiles.customArgs(prefs),
-            allHosts = prefs.allHosts,
+            scope = prefs.scope,
             ipv4Only = !v6Usable,
             virtualDns = if (doh != null) io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS else null,
         )
@@ -133,7 +136,9 @@ class Engine(private val ctx: Context) {
     }
 
     fun onNetworkChanged() {
-        doh?.resetCooldown()
+        Health.reset()
+        doh?.let { it.resetCooldown(); it.warmUp() }
+        CfProxy.reset()
         bridge?.let { it.pool.reset(); it.pool.warmup() }
         val v6 = computeV6()
         // Another kind of network (Wi-Fi <-> mobile) may need other strategies.

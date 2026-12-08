@@ -2,7 +2,11 @@ package io.github.evgeniy04.zapretdroid.core
 
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
+import io.github.evgeniy04.zapretdroid.core.dpi.ChainPicker
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_SMART
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
 import io.github.evgeniy04.zapretdroid.core.net.Cidr
 import io.github.evgeniy04.zapretdroid.core.net.DohServer
@@ -125,7 +129,7 @@ class CoreTest {
         // global IPv6 switch, not the per-group --conn-ip
         assertTrue("--no-ipv6" in args && "--conn-ip" !in args)
         // the timeout is lifted once the server answered
-        assertEquals("5:1", args[args.indexOf("--tcp-timeout") + 1])
+        assertEquals("3:1", args[args.indexOf("--tcp-timeout") + 1])
         // first group refuses TCP to the virtual DNS address, before any --auto
         val firstAuto = args.indexOf("--auto")
         val rst = args.indexOf("--rst")
@@ -136,6 +140,72 @@ class CoreTest {
         assertTrue(args.indexOf("--cache-ttl") > firstAuto)
         // without DoH there is no rst group
         assertTrue("--rst" !in ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, emptyList())))
+    }
+
+    @Test fun byedpiSmartScope() {
+        val chain = Strategies.defaultChain.map { Strategies.byId(it)!! }
+        fun build(scope: String) = ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, chain, scope = scope))
+        fun groups(args: List<String>): List<List<String>> {
+            val out = ArrayList<MutableList<String>>(); out += ArrayList<String>()
+            val it = args.iterator()
+            while (it.hasNext()) {
+                val a = it.next()
+                if (a == "--auto") { out += arrayListOf("auto=" + it.next()) } else out.last() += a
+            }
+            return out
+        }
+        val list = groups(build(SCOPE_LIST)).filter { "--cache-ttl" in it }
+        assertEquals(chain.size, list.size)
+        assertTrue(list.all { "--hosts" in it })
+        val all = groups(build(SCOPE_ALL)).filter { "--cache-ttl" in it }
+        assertTrue(all.none { "--hosts" in it })
+
+        val smart = groups(build(SCOPE_SMART))
+        val tcp = smart.filter { "--cache-ttl" in it }
+        assertEquals(chain.size * 2, tcp.size)
+        // listed hosts: desync at once, then fallbacks on detection
+        assertEquals("auto=none", tcp[0][0])
+        assertTrue(tcp.take(chain.size).all { "--hosts" in it })
+        assertTrue(tcp.drop(1).take(chain.size - 1).all { it[0] == "auto=torst,ssl_err" })
+        // any other host: a plain unconditional group, directly followed by conditional strategies
+        val plainIdx = smart.indexOfFirst { it == listOf("auto=none", "--proto", "tls,http") }
+        assertTrue(plainIdx > 0)
+        val after = smart.subList(plainIdx + 1, plainIdx + 1 + chain.size)
+        assertTrue(after.all { it[0] == "auto=torst,ssl_err" && "--hosts" !in it && "--cache-ttl" in it })
+        // and the default group closes the list
+        assertEquals(listOf("auto=none"), smart.last())
+    }
+
+    @Test fun chainPicker() {
+        fun sc(id: String, ms: Long, vararg ok: String) = ChainPicker.Score(id, ok.toSet(), ms)
+        // best first, then the one that adds what is missing, then a spare of similar quality
+        val chain = ChainPicker.pick(
+            setOf("a"),
+            listOf(sc("s1", 100, "a", "b", "c"), sc("s2", 50, "a", "b"), sc("s3", 500, "d"), sc("s4", 10), sc("s5", 70, "a", "c")),
+        )
+        assertEquals(listOf("s1", "s3", "s2"), chain)
+        // nothing beats "no bypass": keep the defaults
+        assertTrue(ChainPicker.pick(setOf("a", "b"), listOf(sc("s1", 1, "a"))).isEmpty())
+        assertTrue(ChainPicker.pick(emptySet(), listOf(sc("s1", 1))).isEmpty())
+        // never longer than the limit
+        val many = (1..8).map { sc("s$it", it.toLong(), "t$it") }
+        assertEquals(4, ChainPicker.pick(emptySet(), many).size)
+    }
+
+    @Test fun cfCandidatesAlternate() {
+        val both = CfProxy.candidates(2, allowPlain = true, plainOnly = false)
+        assertEquals(CfProxy.DEFAULT_DOMAINS.size * 2, both.size)
+        assertEquals(both.size, both.toSet().size)
+        // TLS and plain alternate from the very first attempts
+        assertTrue(both[0].tls != both[1].tls)
+        assertTrue(CfProxy.candidates(2, allowPlain = false, plainOnly = false).all { it.tls })
+        assertTrue(CfProxy.candidates(2, allowPlain = true, plainOnly = true).none { it.tls })
+    }
+
+    @Test fun dohDefaults() {
+        val eps = DohServer.parseEndpoints(DohServer.DEFAULT_ENDPOINTS.joinToString(", "))
+        assertEquals(DohServer.DEFAULT_ENDPOINTS, eps)
+        assertTrue(eps.size >= 6)
     }
 
     @Test fun customArgsSanitizer() {

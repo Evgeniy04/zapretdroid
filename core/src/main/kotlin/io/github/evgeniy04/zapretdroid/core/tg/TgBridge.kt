@@ -34,6 +34,22 @@ class TgBridge(@Volatile var config: TgConfig) {
     val connectionsPassthrough = AtomicLong()
     val bytesUp = AtomicLong()
     val bytesDown = AtomicLong()
+    /** Route of the last session that carried data from Telegram: "ws", "cf" (TLS) or "cf80". */
+    @Volatile var lastRoute: String? = null; private set
+    @Volatile var lastOkAt = 0L; private set
+    @Volatile var lastDeadAt = 0L; private set
+
+    /**
+     * Looks for a route to Telegram right now (for the status screen and self-repair):
+     * "ws", "cf", "cf80", or null when neither the direct WebSocket nor a fallback connects.
+     */
+    fun probeRoute(dc: Int = 2): String? {
+        pool.connectNow(dc, media = false, test = false)?.let { it.close(); return "ws" }
+        if (!config.cfProxyEnabled) return null
+        val c = CfProxy.connect(dc, config.cfAllowPlain, config.cfNoTls) ?: return null
+        c.ws.close()
+        return if (c.choice.tls) "cf" else "cf80"
+    }
 
     // Safety net: if bridged sessions to a DC keep dying without a single byte from
     // Telegram, stop bridging that DC for a while and let the client talk to it directly.
@@ -182,9 +198,12 @@ class TgBridge(@Volatile var config: TgConfig) {
             ws = pool.connectNow(dc, media, test)
         }
         var via = "ws"
+        var cfChoice: CfProxy.Choice? = null
         if (ws == null && config.cfProxyEnabled && !test) {
-            ws = CfProxy.connect(dc, config.cfNoTls)
-            via = "cf"
+            val c = CfProxy.connect(dc, config.cfAllowPlain, config.cfNoTls)
+            ws = c?.ws
+            cfChoice = c?.choice
+            via = if (c?.choice?.tls == false) "cf80" else "cf"
         }
         if (ws == null) {
             connectionsFallback.incrementAndGet()
@@ -254,7 +273,17 @@ class TgBridge(@Volatile var config: TgConfig) {
             }
         } finally {
             wsConn.close()
-            sessionResult(dc, gotData.get(), upstreamEndedFirst.get())
+            val dead = upstreamEndedFirst.get() && !gotData.get()
+            if (gotData.get()) {
+                lastRoute = via; lastOkAt = System.currentTimeMillis()
+                if (cfChoice == null) pool.reportAlive(dc, media, test)
+            }
+            if (dead) {
+                lastDeadAt = System.currentTimeMillis()
+                // An accepted WebSocket is no proof that the route carries data: next time try another one.
+                if (cfChoice != null) CfProxy.reportDead(dc, cfChoice) else pool.reportDead(dc, media, test)
+            }
+            sessionResult(dc, gotData.get(), dead)
         }
     }
 
@@ -337,7 +366,7 @@ class TgBridge(@Volatile var config: TgConfig) {
             if (b[0].toInt() == 0x16 && b[1].toInt() == 0x03 && (b[2].toInt() and 0xFF) <= 0x04) return true
             return RESERVED_STARTS.any { r -> r[0] == b[0] && r[1] == b[1] && r[2] == b[2] && r[3] == b[3] }
         }
-        private const val DEAD_LIMIT = 4
+        private const val DEAD_LIMIT = 6
         private const val BYPASS_MS = 10 * 60_000L
     }
 }

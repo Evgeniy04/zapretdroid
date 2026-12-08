@@ -21,14 +21,23 @@ object Probe {
         "www.youtube.com", "i.ytimg.com", "redirector.googlevideo.com",
     )
 
+    /** Sites blocked in Russia that are not in the zapret lists: shows how far "any site" mode reaches. */
+    val EXTRA_TARGETS = listOf("www.instagram.com", "x.com", "rutracker.org")
+
     data class Result(val host: String, val ok: Boolean, val ms: Long)
 
-    /** Opens host:443 through SOCKS5 at 127.0.0.1:[socksPort] (domain resolved by the proxy). */
-    fun check(socksPort: Int, host: String, timeoutMs: Int = 7000): Result {
+    /**
+     * Opens host:443 through SOCKS5 at 127.0.0.1:[socksPort]. The name is resolved by [resolve]
+     * (the app's encrypted DNS) when given, because the network's own DNS may simply not know
+     * blocked names; without it the proxy resolves the name itself.
+     */
+    fun check(socksPort: Int, host: String, timeoutMs: Int = 7000, resolve: ((String) -> java.net.InetAddress?)? = null): Result {
         val start = System.nanoTime()
         var raw: Socket? = null
         var tls: Socket? = null
         try {
+            val ip4 = resolve?.let { r -> runCatching { r(host) }.getOrNull()?.address?.takeIf { it.size == 4 } }
+            if (resolve != null && ip4 == null) return Result(host, false, (System.nanoTime() - start) / 1_000_000)
             raw = Socket()
             raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
             raw.soTimeout = timeoutMs
@@ -36,8 +45,13 @@ object Probe {
             o.write(byteArrayOf(5, 1, 0)); o.flush()
             val g = ByteArray(2); i.readFully(g)
             if (g[0].toInt() != 5 || g[1].toInt() != 0) return Result(host, false, 0)
-            val hb = host.toByteArray(Charsets.US_ASCII)
-            o.write(byteArrayOf(5, 1, 0, 3, hb.size.toByte()) + hb + byteArrayOf(1, 0xBB.toByte())); o.flush()
+            if (ip4 != null) {
+                o.write(byteArrayOf(5, 1, 0, 1) + ip4 + byteArrayOf(1, 0xBB.toByte()))
+            } else {
+                val hb = host.toByteArray(Charsets.US_ASCII)
+                o.write(byteArrayOf(5, 1, 0, 3, hb.size.toByte()) + hb + byteArrayOf(1, 0xBB.toByte()))
+            }
+            o.flush()
             val r = ByteArray(4); i.readFully(r)
             if (r[1].toInt() != 0) return Result(host, false, 0)
             val skip = when (r[3].toInt()) { 1 -> 6; 4 -> 18; 3 -> i.read() + 2; else -> 6 }
@@ -58,10 +72,13 @@ object Probe {
         }
     }
 
-    fun checkAll(socksPort: Int, hosts: List<String> = DEFAULT_TARGETS, timeoutMs: Int = 7000): List<Result> {
-        val ex = Executors.newFixedThreadPool(hosts.size.coerceIn(1, 8))
+    fun checkAll(
+        socksPort: Int, hosts: List<String> = DEFAULT_TARGETS, timeoutMs: Int = 7000,
+        resolve: ((String) -> java.net.InetAddress?)? = null,
+    ): List<Result> {
+        val ex = Executors.newFixedThreadPool(hosts.size.coerceIn(1, 10))
         try {
-            val fs = ex.invokeAll(hosts.map { h -> Callable { check(socksPort, h, timeoutMs) } }, timeoutMs * 3L, TimeUnit.MILLISECONDS)
+            val fs = ex.invokeAll(hosts.map { h -> Callable { check(socksPort, h, timeoutMs, resolve) } }, timeoutMs * 3L, TimeUnit.MILLISECONDS)
             return fs.mapIndexed { idx, f -> runCatching { f.get() }.getOrElse { Result(hosts[idx], false, 0) } }
         } finally { ex.shutdownNow() }
     }

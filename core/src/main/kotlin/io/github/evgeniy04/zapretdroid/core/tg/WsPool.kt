@@ -15,6 +15,8 @@ class WsPool(@Volatile var config: TgConfig) {
     private val refilling = HashSet<Key>()
     private val failures = HashMap<Key, Int>()
     private val retryAfter = HashMap<Key, Long>()
+    private val deadStrikes = HashMap<Key, Int>()
+    private val deadUntil = HashMap<Key, Long>()
     private val lock = Any()
     private val threadNo = AtomicInteger()
     private val exec: ExecutorService = Executors.newCachedThreadPool { r ->
@@ -28,6 +30,7 @@ class WsPool(@Volatile var config: TgConfig) {
         if (config.poolSize <= 0) return null
         val key = Key(dc, media, test)
         synchronized(lock) {
+            if (dead(key)) return null
             val q = idle.getOrPut(key) { ArrayDeque() }
             while (q.isNotEmpty()) {
                 val ws = q.pollFirst()
@@ -46,8 +49,32 @@ class WsPool(@Volatile var config: TgConfig) {
      * keeps probing the route in the background (with a growing delay) and clears this itself.
      */
     fun routeDown(dc: Int, media: Boolean, test: Boolean): Boolean = synchronized(lock) {
-        (failures[Key(dc, media, test)] ?: 0) > 0
+        val key = Key(dc, media, test)
+        (failures[key] ?: 0) > 0 || dead(key)
     }
+
+    /**
+     * A session over this route connected but Telegram never answered through it. An accepted
+     * WebSocket alone proves nothing, so the route is not used again for a while (longer each
+     * time), whatever the background refills say; callers use a fallback meanwhile.
+     */
+    fun reportDead(dc: Int, media: Boolean, test: Boolean) {
+        synchronized(lock) {
+            val key = Key(dc, media, test)
+            idle.remove(key)?.forEach { it.close() }
+            val n = minOf((deadStrikes[key] ?: 0) + 1, 5)
+            deadStrikes[key] = n
+            deadUntil[key] = System.currentTimeMillis() + minOf(DEAD_MS shl (n - 1), DEAD_MAX_MS)
+        }
+    }
+
+    /** A session over this route carried data from Telegram. */
+    fun reportAlive(dc: Int, media: Boolean, test: Boolean) {
+        synchronized(lock) { val key = Key(dc, media, test); deadStrikes.remove(key); deadUntil.remove(key) }
+    }
+
+    // call with lock held
+    private fun dead(key: Key) = (deadUntil[key] ?: 0L) > System.currentTimeMillis()
 
     /** Opens a fresh connection synchronously (used when the pool is empty). */
     fun connectNow(dc: Int, media: Boolean, test: Boolean): RawWebSocket? {
@@ -99,6 +126,10 @@ class WsPool(@Volatile var config: TgConfig) {
                     Log.i(TAG, "WS refill failed for DC${key.dc}${if (key.media) "m" else ""}, retry in ${delay / 1000}s")
                 }
             }
+            // The direct route is down: find a working fallback now, before a client has to wait for it.
+            if (ok == 0 && !stopped && !key.test && config.cfProxyEnabled && CfProxy.lastChoice(key.dc) == null) {
+                CfProxy.connect(key.dc, config.cfAllowPlain, config.cfNoTls)?.ws?.close()
+            }
         } catch (e: Throwable) {
             // e.g. the pool was shut down in the middle of a refill; must not escape the thread
         } finally {
@@ -139,7 +170,7 @@ class WsPool(@Volatile var config: TgConfig) {
     fun reset() {
         synchronized(lock) {
             idle.values.forEach { q -> q.forEach { it.close() } }
-            idle.clear(); failures.clear(); retryAfter.clear()
+            idle.clear(); failures.clear(); retryAfter.clear(); deadStrikes.clear(); deadUntil.clear()
             frontingFirst = false
         }
     }
@@ -159,6 +190,8 @@ class WsPool(@Volatile var config: TgConfig) {
         private const val REFILL_BUDGET_MS = 16_000L
         private const val BACKOFF_MS = 15_000L
         private const val BACKOFF_MAX_MS = 600_000L
+        private const val DEAD_MS = 120_000L
+        private const val DEAD_MAX_MS = 1_800_000L
         /** SNI used by tg-ws-proxy for domain fronting. */
         const val FRONTING_SNI = "sprinthost.ru"
     }

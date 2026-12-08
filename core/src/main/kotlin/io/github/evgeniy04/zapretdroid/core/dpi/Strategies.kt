@@ -56,10 +56,60 @@ object Strategies {
             "tlsrec_sni", "Только TLS-запись в SNI", "ALT7 (multisplit по SNI)",
             listOf("--tlsrec", "3+s"),
         ),
+        // --- Strategies reported as working on Russian mobile operators in 2026 by users of
+        // ByeDPI-based apps (see docs/RESEARCH.md for where each one comes from). ---
+        Strategy(
+            "oob_tlsrec_end", "OOB + TLS-запись в конце SNI", "ByeByeDPI по умолчанию",
+            listOf("--oob", "1", "--tlsrec", "-5+se"),
+        ),
+        Strategy(
+            "fake_sni_disorder", "Disorder + fake с чужим SNI", "Yota / МегаФон / Т2 / Билайн, 2026",
+            listOf("--disorder", "1", "--fake-sni", "google.com", "--fake-tls-mod", "rand", "--fake", "-1"),
+        ),
+        Strategy(
+            "fake_sni_ya", "Disorder + fake с SNI ya.ru", "вариант для Билайна",
+            listOf("--disorder", "1", "--fake-sni", "ya.ru", "--fake-tls-mod", "rand", "--fake", "-1"),
+        ),
+        Strategy(
+            "ladder", "Лесенка split/disorder", "Т2 / МТС / Билайн, 2026",
+            listOf(
+                "--disorder", "1", "--split", "1+s", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s",
+                "--split", "12+s", "--disorder", "15+s", "--split", "20+s", "--disorder", "25+s",
+                "--split", "30+s", "--disorder", "35+s",
+            ),
+        ),
+        Strategy(
+            "ladder_md5", "Лесенка + TLS-запись + md5sig", "Ростелеком и др., 2026",
+            listOf(
+                "--disorder", "1", "--disorder", "3+s", "--split", "6+s", "--disorder", "9+s", "--split", "12+s",
+                "--disorder", "15+s", "--split", "20+s", "--disorder", "25+s", "--split", "30+s",
+                "--disorder", "35+s", "--tlsrec", "1+s", "--md5sig",
+            ),
+        ),
+        Strategy(
+            "split0_oob", "Split 0 + OOB + disorder", "Т2, 2026",
+            listOf("--split", "0", "--oob", "1", "--disorder", "1", "--tlsrec", "1+s"),
+        ),
+        Strategy(
+            "fake_tlsrec", "Fake + TLS-запись", "Т2, 2026 (запасная)",
+            listOf("--fake", "-1", "--tlsrec", "1+s"),
+        ),
+        Strategy(
+            "disoob_tlsrec25", "Disorder OOB + TLS-запись 25", "Т2, 2026",
+            listOf("--disoob", "1", "--tlsrec", "25+s"),
+        ),
+        Strategy(
+            "disoob_split_oob", "Disorder OOB + split + OOB", "МегаФон, 2026",
+            listOf("--disoob", "1+s", "--split", "25+s", "--oob", "5+s"),
+        ),
+        Strategy(
+            "oob_splits", "OOB + два split", "Т2 / МегаФон, 2025",
+            listOf("--oob", "1", "--split", "4", "--split", "6"),
+        ),
     )
 
     /** Order used before the tester has produced any result. */
-    val defaultChain = listOf("disorder_sni", "fake_ttl", "split_tlsrec")
+    val defaultChain = listOf("oob_tlsrec_end", "fake_sni_disorder", "disorder_sni", "ladder")
 
     fun byId(id: String): Strategy? = all.firstOrNull { it.id == id }
 }

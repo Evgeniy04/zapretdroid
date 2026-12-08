@@ -9,7 +9,9 @@ data class TgConfig(
     val cfProxyEnabled: Boolean = true,
     /** Domains from the user; when non-empty they replace the built-in pool. */
     val cfProxyUserDomains: List<String> = emptyList(),
-    /** Use port 80 instead of 443 for CF proxy. */
+    /** Let the Cloudflare fallback also use plain WebSocket on port 80 when TLS does not get through. */
+    val cfAllowPlain: Boolean = true,
+    /** Use only port 80 for the Cloudflare fallback. */
     val cfNoTls: Boolean = false,
 ) {
     companion object {

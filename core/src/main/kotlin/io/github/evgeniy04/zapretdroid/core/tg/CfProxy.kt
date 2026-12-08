@@ -53,39 +53,97 @@ object CfProxy {
     }
 
     // ---- balancer ----
+    /** One way to reach a fallback domain: over TLS (443) or as a plain WebSocket (80). */
+    data class Choice(val domain: String, val tls: Boolean)
+
+    class Conn(val ws: RawWebSocket, val choice: Choice)
+
     @Volatile private var domains: List<String> = DEFAULT_DOMAINS
-    private val dcToDomain = ConcurrentHashMap<Int, String>()
+    private val sticky = ConcurrentHashMap<Int, Choice>()
+    /** Choice -> monotonic time (ms) until which it is skipped after a failure. */
+    private val cooldown = ConcurrentHashMap<Choice, Long>()
+    private val okTls = java.util.concurrent.atomic.AtomicInteger()
+    private val okPlain = java.util.concurrent.atomic.AtomicInteger()
+
+    private fun nowMs() = System.nanoTime() / 1_000_000
 
     fun setDomains(list: List<String>) {
         if (list.isEmpty() || list.toSet() == domains.toSet()) return
         domains = list.toList()
-        dcToDomain.clear()
+        sticky.clear(); cooldown.clear()
     }
 
-    fun domainsForDc(dc: Int): List<String> {
-        val cur = dcToDomain[dc]
-        val rest = domains.shuffled().filter { it != cur }
-        return if (cur != null) listOf(cur) + rest else rest
+    /** Forgets what worked and what did not (the network changed). */
+    fun reset() {
+        sticky.clear(); cooldown.clear(); okTls.set(0); okPlain.set(0)
+    }
+
+    /** Which way worked last for [dc], for the status screen; null if none yet. */
+    fun lastChoice(dc: Int): Choice? = sticky[dc]
+
+    /**
+     * Candidates in the order tg-ws-proxy tries them: what worked last time first, then domains
+     * in random order, alternating TLS and plain so that a network that blocks one of the two
+     * is detected after a single timeout.
+     */
+    internal fun candidates(dc: Int, allowPlain: Boolean, plainOnly: Boolean): List<Choice> {
+        val modes = when {
+            plainOnly -> listOf(false)
+            !allowPlain -> listOf(true)
+            okPlain.get() > okTls.get() -> listOf(false, true)
+            else -> listOf(true, false)
+        }
+        val out = LinkedHashSet<Choice>()
+        sticky[dc]?.let { if (it.tls in modes && it.domain in domains) out += it }
+        val doms = domains.shuffled()
+        for (round in modes.indices) doms.forEachIndexed { i, d -> out += Choice(d, modes[(i + round) % modes.size]) }
+        return out.toList()
     }
 
     /**
-     * Tries a few CF domains; returns a connected WebSocket or null. TLS is used unless the
-     * user explicitly chose the port-80 variant ([noTls]); there is no automatic downgrade.
+     * Tries fallback domains until one answers or [budgetMs] is spent; returns null if none did.
+     *
+     * [allowPlain] also permits the port-80 variant (as tg-ws-proxy does): on many mobile networks
+     * it is the only one that still works. What travels inside is the same obfuscated MTProto
+     * stream a Telegram client sends over plain TCP anyway, so message contents stay encrypted
+     * end to end; only the outer TLS wrapper is missing.
      */
-    fun connect(dc: Int, noTls: Boolean): RawWebSocket? {
-        val candidates = domainsForDc(dc).take(3)
-        for (base in candidates) {
-            val host = "kws$dc.$base"
+    fun connect(dc: Int, allowPlain: Boolean, plainOnly: Boolean = false, budgetMs: Long = 9_000): Conn? {
+        val deadline = nowMs() + budgetMs
+        var attempt = 0
+        for (c in candidates(dc, allowPlain, plainOnly)) {
+            val now = nowMs()
+            if ((cooldown[c] ?: 0L) > now) continue
+            val left = deadline - now
+            if (left < 800 || attempt >= MAX_ATTEMPTS) break
+            val timeout = minOf(TIMEOUTS_MS[minOf(attempt, TIMEOUTS_MS.size - 1)], left).toInt()
+            attempt++
+            val host = "kws$dc.${c.domain}"
             try {
-                val ws = RawWebSocket.connect(host, host, secure = !noTls, timeoutMs = 4_000)
-                dcToDomain[dc] = base
-                return ws
+                val ws = RawWebSocket.connect(host, host, secure = c.tls, timeoutMs = timeout)
+                sticky[dc] = c
+                (if (c.tls) okTls else okPlain).incrementAndGet()
+                return Conn(ws, c)
             } catch (e: Exception) {
-                Log.d(TAG, "cf connect failed (${e.javaClass.simpleName})")
+                cooldown[c] = nowMs() + COOLDOWN_MS
+                if (sticky[dc] == c) sticky.remove(dc)
+                Log.d(TAG, "cf connect failed tls=${c.tls} (${e.javaClass.simpleName})")
             }
         }
         return null
     }
 
+    /** A session over [c] connected but Telegram never answered through it: avoid it for a while. */
+    fun reportDead(dc: Int, c: Choice) {
+        cooldown[c] = nowMs() + DEAD_COOLDOWN_MS
+        if (sticky[dc] == c) sticky.remove(dc)
+        val counter = if (c.tls) okTls else okPlain
+        if (counter.get() > 0) counter.decrementAndGet()
+    }
+
     private const val TAG = "CfProxy"
+    private val TIMEOUTS_MS = longArrayOf(3_000, 3_000, 5_000)
+    private const val MAX_ATTEMPTS = 4
+    private const val COOLDOWN_MS = 30_000L
+    private const val DEAD_COOLDOWN_MS = 120_000L
 }

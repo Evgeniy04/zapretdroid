@@ -74,6 +74,11 @@ object Controller {
         }
     }
 
+    /** Something shown on screen changed (state, health, progress). May be called from any thread. */
+    fun notifyChanged() = ui {
+        listeners.forEach { runCatching { it() } }
+    }
+
     private fun ui(f: () -> Unit) { if (Looper.myLooper() == Looper.getMainLooper()) f() else main.post(f) }
 
     const val VPN_NONE = 0

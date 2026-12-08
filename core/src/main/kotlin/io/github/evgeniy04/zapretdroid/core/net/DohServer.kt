@@ -137,6 +137,42 @@ class DohServer(
     }
 
     /**
+     * Asks every endpoint at once (in the background) and starts with the one that answers first,
+     * so that the first real queries do not wait for blocked servers one after another.
+     * The test question is a fixed public name, never anything the user asked for.
+     */
+    fun warmUp() {
+        if (endpoints.size < 2 || !warming.compareAndSet(false, true)) return
+        val q = buildQuery(WARMUP_NAME) ?: run { warming.set(false); return }
+        val first = java.util.concurrent.atomic.AtomicBoolean(false)
+        val left = java.util.concurrent.atomic.AtomicInteger(endpoints.size)
+        endpoints.forEachIndexed { idx, ep ->
+            Thread({
+                try {
+                    val r = doh(ep, q, WARMUP_TIMEOUT_MS)
+                    if (r.answer != null) {
+                        backoff.set(idx, 0); badUntil.set(idx, 0)
+                        if (first.compareAndSet(false, true)) preferred = idx
+                    } else if (!r.reached) {
+                        val k = backoff.incrementAndGet(idx).coerceAtMost(8)
+                        badUntil.set(idx, nowMs() + minOf(COOLDOWN_MS shl (k - 1), COOLDOWN_MAX_MS))
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (left.decrementAndGet() == 0) {
+                        warming.set(false)
+                        anyReachable = first.get()
+                    }
+                }
+            }, "doh-warm").apply { isDaemon = true; start() }
+        }
+    }
+
+    private val warming = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Result of the last [warmUp]: did any encrypted endpoint answer; null = not known yet. */
+    @Volatile var anyReachable: Boolean? = null; private set
+
+    /**
      * Resolves [host] to IPv4 addresses through this resolver (used for the app's own
      * connections, so that their names do not go to the network's DNS in clear text).
      */
@@ -226,7 +262,15 @@ class DohServer(
         private const val COOLDOWN_MAX_MS = 300_000L
         /** Inside 198.18.0.0/15 (benchmarking range, never a real LAN or internet address). */
         const val VIRTUAL_DNS = "198.18.0.53"
-        val DEFAULT_ENDPOINTS = listOf("https://8.8.8.8/dns-query", "https://8.8.4.4/dns-query", "https://1.1.1.1/dns-query")
+        /** Google, Cloudflare and Quad9, by address. Several providers: operators block them one by one. */
+        val DEFAULT_ENDPOINTS = listOf(
+            "https://8.8.8.8/dns-query", "https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query",
+            "https://8.8.4.4/dns-query", "https://1.0.0.1/dns-query", "https://149.112.112.112/dns-query",
+        )
+        /** Defaults of earlier versions; a stored copy of them is replaced by the current defaults. */
+        val LEGACY_DEFAULTS = listOf("https://8.8.8.8/dns-query, https://8.8.4.4/dns-query, https://1.1.1.1/dns-query")
+        private const val WARMUP_NAME = "example.com"
+        private const val WARMUP_TIMEOUT_MS = 3000L
 
         /** Accepts only https://<IP literal>/path endpoints. */
         fun parseEndpoints(s: String): List<String> =

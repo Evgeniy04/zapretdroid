@@ -15,16 +15,16 @@ class LogActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "Журнал"
-        val col = Ui.screen(this)
-        col.addView(Ui.text(this, "Журнал хранится только в памяти и очищается при перезапуске. Адреса и домены скрыты.", 12f))
-        col.addView(Ui.button(this, "Скопировать") {
+        val col = Ui.screen(this, "Журнал событий")
+        col.addView(Ui.hint(this, "Журнал хранится только в памяти телефона и очищается при перезапуске. Адреса и названия сайтов в него не попадают."))
+        col.addView(Ui.softButton(this, "Скопировать") {
             getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText("log", text()))
             Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
         })
-        col.addView(Ui.button(this, "Очистить") { AppLog.clear(); tv.text = text() })
-        tv = Ui.text(this, "", 12f).apply { typeface = android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
-        col.addView(tv)
+        col.addView(Ui.softButton(this, "Очистить") { AppLog.clear(); tv.text = text() })
+        col.addView(Ui.spacer(this, 12))
+        tv = Ui.mono(this)
+        col.addView(Ui.card(this).apply { addView(tv) })
         tv.text = text()
     }
 

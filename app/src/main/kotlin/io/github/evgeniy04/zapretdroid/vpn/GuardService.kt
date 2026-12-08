@@ -21,9 +21,9 @@ import io.github.evgeniy04.zapretdroid.Controller.State
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.R
 import io.github.evgeniy04.zapretdroid.safely
-import io.github.evgeniy04.zapretdroid.engine.EngineFiles
+import io.github.evgeniy04.zapretdroid.engine.Care
+import io.github.evgeniy04.zapretdroid.engine.Health
 import io.github.evgeniy04.zapretdroid.engine.ListUpdater
-import io.github.evgeniy04.zapretdroid.engine.StrategyTester
 import io.github.evgeniy04.zapretdroid.ui.MainActivity
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -40,6 +40,7 @@ class GuardService : Service() {
     private lateinit var cm: ConnectivityManager
     private val vpnNets = ConcurrentHashMap<Network, Boolean>()
     private var registered = false
+    @Volatile private var destroyed = false
     private var lastState: State? = null
     private val listener: () -> Unit = {
         handler.post {
@@ -48,7 +49,7 @@ class GuardService : Service() {
             if (st == State.RUNNING && lastState != State.RUNNING) {
                 // Check soon after every start: this network may need other strategies.
                 handler.removeCallbacks(healthTick)
-                handler.postDelayed(healthTick, 20_000)
+                handler.postDelayed(healthTick, 8_000)
             }
             lastState = st
         }
@@ -177,40 +178,21 @@ class GuardService : Service() {
         override fun run() {
             handler.removeCallbacks(this)
             handler.postDelayed(this, HEALTH_INTERVAL)
-            if (!prefs.healthChecks) return
-            val e = Controller.engine ?: return
-            if (!Controller.vpnUp || StrategyTester.isRunning) return
-            submitBg { healthCheck(e.socksPort) }
+            if (!prefs.healthChecks || !Controller.vpnUp || Care.isRunning) return
+            val tick: Runnable = this
+            submitBg {
+                Care.run(this@GuardService, deep = false)
+                // Something is wrong (blocked network, bypass not working): look again sooner.
+                if (Health.problem && !destroyed) handler.post {
+                    handler.removeCallbacks(tick)
+                    handler.postDelayed(tick, HEALTH_RETRY_INTERVAL)
+                }
+            }
         }
     }
 
     private fun submitBg(task: () -> Unit) {
         try { bg.execute { safely("guard") { task() } } } catch (_: java.util.concurrent.RejectedExecutionException) {}
-    }
-
-    private fun healthCheck(port: Int) {
-        if (port <= 0 || !NetUtil.hasInternet(this)) return
-        val key = NetUtil.networkKey(this)
-        val auto = prefs.strategyMode == "auto"
-        // A kind of network we have never tuned for (e.g. first time on mobile data): run the
-        // tester once without waiting for a failed check.
-        val neverTested = auto && prefs.testedChainFor(key).isEmpty() && prefs.lastAutoTestAt(key) == 0L
-        if (!neverTested) {
-            val (ok, total) = StrategyTester.quickCheck(port)
-            if (ok * 3 >= total * 2) return // at least 2 of 3 fine
-            AppLog.w("guard", "проверка доступности: $ok/$total — возможно, стратегия перестала работать")
-            if (!auto) return
-            if (System.currentTimeMillis() - prefs.lastAutoTestAt(key) < 6 * 3600_000L) return
-        } else {
-            AppLog.i("guard", "новый тип сети — подбираю стратегию")
-        }
-        prefs.setLastAutoTestAt(key, System.currentTimeMillis())
-        val before = EngineFiles.chain(prefs)
-        StrategyTester.run(this) ?: return
-        if (EngineFiles.chain(prefs) != before) {
-            AppLog.i("guard", "найдена новая стратегия: ${EngineFiles.describe(prefs)}")
-            Controller.engine?.reloadDesync()
-        }
     }
 
     private val listsTick: Runnable = object : Runnable {
@@ -227,7 +209,11 @@ class GuardService : Service() {
     private fun buildNotification(): Notification {
         val st = Controller.state
         val (title, text) = when (st) {
-            State.RUNNING -> "Обход работает" to EngineFiles.describe(prefs)
+            State.RUNNING -> when (Health.net) {
+                Health.Net.WHITELIST -> "Оператор ограничил интернет" to "Сейчас открываются только разрешённые сайты — обход здесь бессилен"
+                Health.Net.NO_INTERNET -> "Нет интернета" to "Обход включится, когда появится связь"
+                else -> "Обход работает" to (Health.busy ?: "Заблокированные сайты и Telegram открываются как обычно")
+            }
             State.STARTING -> "Запуск…" to ""
             State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to "Включится сам, когда другой VPN отключится"
             State.REVOKED -> "Отключено системой" to "Нажмите «Возобновить», чтобы включить обход снова"
@@ -272,6 +258,7 @@ class GuardService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         Controller.removeListener(listener)
         handler.removeCallbacksAndMessages(null)
         if (registered) {
@@ -288,5 +275,6 @@ class GuardService : Service() {
         const val ACTION_RESUME = "io.github.evgeniy04.zapretdroid.RESUME"
         const val WATCHDOG_INTERVAL = 30_000L
         const val HEALTH_INTERVAL = 30 * 60_000L
+        const val HEALTH_RETRY_INTERVAL = 10 * 60_000L
     }
 }

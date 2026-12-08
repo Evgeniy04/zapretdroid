@@ -75,6 +75,10 @@ class EngineFiles(private val ctx: Context) {
             return s.kept.takeIf { it.isNotEmpty() }
         }
 
+        /** Plain DNS servers from the settings (address literals only). */
+        fun plainDns(prefs: Prefs): List<String> =
+            prefs.dnsServers.split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+
         fun describe(prefs: Prefs): String = when (prefs.strategyMode) {
             "custom" -> "свои аргументы"
             "auto" -> "авто: " + chain(prefs).joinToString(" → ") { it.title }

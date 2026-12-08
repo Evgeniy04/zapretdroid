@@ -32,23 +32,31 @@ class AppsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "Приложения в туннеле"
         prefs = Prefs(this)
         selected += prefs.appPackages
 
-        val root = LinearLayout(this).apply {
+        val pal = Ui.window(this)
+        val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val p = Ui.dp(this@AppsActivity, 12)
-            setPadding(p, p, p, p)
+            setBackgroundColor(pal.bg)
             fitsSystemWindows = true
         }
+        outer.addView(Ui.header(this, "Приложения"))
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = Ui.dp(this@AppsActivity, 20)
+            setPadding(p, Ui.dp(this@AppsActivity, 4), p, Ui.dp(this@AppsActivity, 12))
+        }
+        outer.addView(root, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val group = RadioGroup(this)
         val modes = listOf("all" to "Все приложения", "exclude" to "Все, кроме отмеченных", "only" to "Только отмеченные")
         modes.forEachIndexed { i, (m, label) ->
-            group.addView(RadioButton(this).apply { id = 100 + i; text = label; isChecked = prefs.appMode == m })
+            group.addView(RadioButton(this).apply {
+                id = 100 + i; text = label; textSize = 16f; setTextColor(pal.text); isChecked = prefs.appMode == m
+            })
         }
         root.addView(group)
-        root.addView(Ui.text(this, "Совет: банковские приложения, которые ругаются на VPN, можно исключить.", 12f))
+        root.addView(Ui.hint(this, "Совет: банковские приложения, которые ругаются на VPN, можно исключить из обхода."))
         val search = Ui.edit(this, "", "Поиск")
         root.addView(search)
         val list = ListView(this)
@@ -61,7 +69,7 @@ class AppsActivity : Activity() {
             Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
             finish()
         })
-        setContentView(root)
+        setContentView(outer)
 
         adapter = object : BaseAdapter() {
             override fun getCount() = shown.size
@@ -70,6 +78,7 @@ class AppsActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
                 val cb = (convertView as? CheckBox) ?: CheckBox(this@AppsActivity).apply {
                     val p = Ui.dp(this@AppsActivity, 6); setPadding(p, p, p, p)
+                    setTextColor(pal.text)
                 }
                 val item = shown[position]
                 cb.setOnCheckedChangeListener(null)

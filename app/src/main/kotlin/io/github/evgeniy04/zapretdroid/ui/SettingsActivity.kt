@@ -1,149 +1,250 @@
 package io.github.evgeniy04.zapretdroid.ui
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
 import android.widget.ArrayAdapter
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.Spinner
 import android.widget.Toast
 import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
+import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_SMART
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
 import io.github.evgeniy04.zapretdroid.core.net.Cidr
+import io.github.evgeniy04.zapretdroid.core.net.DohServer
+import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.core.tg.TgConfig
+import io.github.evgeniy04.zapretdroid.engine.ListUpdater
+import io.github.evgeniy04.zapretdroid.safely
 
+/**
+ * Settings. The few things an ordinary user may want are at the top; everything technical is
+ * folded away under "advanced" and has working defaults.
+ */
 class SettingsActivity : Activity() {
+    private val handler = Handler(Looper.getMainLooper())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "Настройки"
         val p = Prefs(this)
-        val col = Ui.screen(this)
+        var save: () -> Unit = {}
+        val col = Ui.screen(this, "Настройки", Ui.button(this, "Сохранить") { save() })
 
-        // ---- DPI ----
+        // ---- main ----
+        col.addView(Ui.section(this, "Что обходить"))
+        val main = Ui.card(this)
+        val scopes = listOf(
+            SCOPE_SMART to "Все заблокированные сайты (рекомендуется)",
+            SCOPE_LIST to "Только YouTube, Discord и сайты из списков",
+            SCOPE_ALL to "Все сайты подряд",
+        )
+        val scopeGroup = RadioGroup(this)
+        scopes.forEachIndexed { i, (id, label) ->
+            scopeGroup.addView(RadioButton(this).apply {
+                this.id = 200 + i
+                text = label
+                textSize = 16f
+                setTextColor(Ui.palette(this@SettingsActivity).text)
+                isChecked = p.scope == id
+                minHeight = Ui.dp(this@SettingsActivity, 44)
+            })
+        }
+        main.addView(scopeGroup)
+        main.addView(Ui.hint(this,
+            "В рекомендуемом режиме приложение само замечает, что сайт заблокирован, и включает для него обход. " +
+                "Обычные сайты и банки при этом открываются напрямую, как без приложения."))
+        col.addView(main)
+
+        val basics = Ui.card(this)
+        val tgOn = Ui.toggle(this, "Telegram", "Работает без прокси и дополнительных настроек", p.tgEnabled)
+        basics.addView(tgOn.view)
+        basics.addView(Ui.divider(this))
+        val doh = Ui.toggle(this, "Шифровать DNS", "Оператор не видит, какие сайты вы открываете, и не может подменить ответ", p.dohEnabled)
+        basics.addView(doh.view)
+        basics.addView(Ui.divider(this))
+        basics.addView(Ui.navRow(this, "Приложения", "Выбрать, какие приложения работают через обход") {
+            startActivity(Intent(this, AppsActivity::class.java))
+        })
+        col.addView(basics)
+
+        col.addView(Ui.section(this, "Свои сайты"))
+        val sites = Ui.card(this)
+        sites.addView(Ui.hint(this, "Если какой-то сайт не открывается — добавьте его сюда, по одному в строке. Поддомены учитываются сами."))
+        val userHosts = Ui.edit(this, p.userHosts, "example.com", multiline = true)
+        sites.addView(userHosts)
+        col.addView(sites)
+
+        col.addView(Ui.section(this, "Помощь"))
+        val help = Ui.card(this)
+        help.addView(Ui.navRow(this, "Диагностика", "Отчёт о том, что работает в вашей сети") {
+            startActivity(Intent(this, DiagActivity::class.java))
+        })
+        help.addView(Ui.divider(this))
+        help.addView(Ui.navRow(this, "Журнал событий") { startActivity(Intent(this, LogActivity::class.java)) })
+        help.addView(Ui.divider(this))
+        help.addView(Ui.navRow(this, "Обновить списки сайтов", "Обычно обновляются сами раз в неделю") { updateLists() })
+        col.addView(help)
+
+        // ---- advanced ----
+        val adv = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        lateinit var advButton: android.widget.TextView
+        advButton = Ui.softButton(this, "Показать расширенные настройки") {
+            val show = adv.visibility != View.VISIBLE
+            adv.visibility = if (show) View.VISIBLE else View.GONE
+            advButton.text = if (show) "Скрыть расширенные настройки" else "Показать расширенные настройки"
+        }
+        col.addView(advButton)
+        col.addView(Ui.spacer(this, 8))
+        col.addView(adv)
+
+        adv.addView(Ui.section(this, "Способ обхода"))
         val dpi = Ui.card(this)
-        dpi.addView(Ui.title(this, "Обход DPI", 17f))
-        dpi.addView(Ui.text(this, "Стратегия:"))
         val modes = listOf("auto") + Strategies.all.map { it.id } + "custom"
-        val labels = listOf("Авто (подбор и резервные стратегии)") +
-            Strategies.all.map { "${it.title} — как ${it.basedOn}" } + "Свои аргументы byedpi"
+        val labels = listOf("Автоматически (рекомендуется)") + Strategies.all.map { it.title } + "Свои параметры byedpi"
         val spinner = Spinner(this)
         spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
         spinner.setSelection(modes.indexOf(p.strategyMode).coerceAtLeast(0))
         dpi.addView(spinner)
-        dpi.addView(Ui.text(this, "Свои аргументы byedpi (для режима «Свои аргументы», заменяют TCP-стратегию):", 13f))
-        val custom = Ui.edit(this, p.customArgs, "например: --disorder 1 --tlsrec 1+s")
+        dpi.addView(Ui.hint(this, "В автоматическом режиме приложение само проверяет ${Strategies.all.size} способов и выбирает подходящие для каждой сети."))
+        dpi.addView(Ui.hint(this, "Свои параметры byedpi (для режима «Свои параметры»):"))
+        val custom = Ui.edit(this, p.customArgs, "--disorder 1 --tlsrec 1+s")
         dpi.addView(custom)
-        val quic = Ui.check(this, "Фейки QUIC (UDP 443) — профиль «Domain Quic»", p.quicFake)
-        val voice = Ui.check(this, "Голос Discord (UDP 19294-19344, 50000-50100)", p.discordVoice)
-        val all = Ui.check(this, "Применять обход ко всем сайтам, а не только к спискам", p.allHosts)
-        val health = Ui.check(this, "Проверять работу и подбирать стратегию заново при сбоях", p.healthChecks)
-        listOf(quic, voice, all, health).forEach { dpi.addView(it) }
-        col.addView(dpi)
-
-        // ---- lists ----
-        val lists = Ui.card(this)
-        lists.addView(Ui.title(this, "Списки доменов", 17f))
-        lists.addView(Ui.text(this, "Свои домены для обхода (по одному в строке; поддомены включаются):", 13f))
-        val userHosts = Ui.edit(this, p.userHosts, "example.com", multiline = true)
-        lists.addView(userHosts)
-        lists.addView(Ui.text(this, "Домены-исключения (обход к ним не применяется):", 13f))
+        val health = Ui.toggle(this, "Следить за работой", "Проверять обход и подбирать другой способ, если он перестал работать", p.healthChecks)
+        val quic = Ui.toggle(this, "Обход для QUIC", "Протокол, которым пользуются YouTube и Google (UDP 443)", p.quicFake)
+        val voice = Ui.toggle(this, "Голосовые каналы Discord", null, p.discordVoice)
+        val autoUpd = Ui.toggle(this, "Обновлять списки сайтов", "Раз в неделю, из репозитория zapret-discord-youtube на GitHub", p.autoUpdateLists)
+        listOf(health, quic, voice, autoUpd).forEach { dpi.addView(it.view) }
+        dpi.addView(Ui.hint(this, "Сайты-исключения (обход к ним не применяется никогда):"))
         val userExcl = Ui.edit(this, p.userExclude, "bank.ru", multiline = true)
-        lists.addView(userExcl)
-        val autoUpd = Ui.check(this, "Еженедельно обновлять списки из репозитория zapret-discord-youtube", p.autoUpdateLists)
-        lists.addView(autoUpd)
-        col.addView(lists)
+        dpi.addView(userExcl)
+        adv.addView(dpi)
 
-        // ---- network ----
+        adv.addView(Ui.section(this, "Сеть"))
         val net = Ui.card(this)
-        net.addView(Ui.title(this, "Сеть", 17f))
-        val doh = Ui.check(this, "Шифровать DNS (DNS-over-HTTPS)", p.dohEnabled)
-        net.addView(doh)
-        net.addView(Ui.text(this, "Серверы DoH (https://IP/путь, через запятую):", 13f))
-        val dohUrls = Ui.edit(this, p.dohEndpoints, "https://8.8.8.8/dns-query")
+        net.addView(Ui.hint(this, "Серверы шифрованного DNS (https://IP/путь, через запятую). По умолчанию — Google, Cloudflare и Quad9:"))
+        val dohUrls = Ui.edit(this, p.dohEndpoints, DohServer.DEFAULT_ENDPOINTS.first())
         net.addView(dohUrls)
-        net.addView(Ui.text(this, "Обычные DNS-серверы (используются, если DoH выключен или недоступен):", 13f))
+        net.addView(Ui.hint(this, "Обычные DNS-серверы:"))
         val dns = Ui.edit(this, p.dnsServers, "8.8.8.8, 8.8.4.4")
         net.addView(dns)
-        val dnsFallback = Ui.check(this, "Если DoH недоступен — использовать обычный DNS (без шифрования)", p.dnsPlainFallback)
-        net.addView(dnsFallback)
-        net.addView(Ui.text(this,
-            "С выключенной галочкой запросы никогда не уходят в открытом виде, но при блокировке DoH-серверов сайты перестанут открываться.", 12f))
-        val v6 = Ui.check(this, "Разрешить IPv6 (если сеть его поддерживает)", p.ipv6Mode == "auto")
-        net.addView(v6)
-        val hiddenVpn = Ui.check(this, "Не ждать VPN, который не касается этого приложения", p.ignoreHiddenVpn)
-        net.addView(hiddenVpn)
-        net.addView(Ui.text(this,
-            "Для VPN рабочего профиля: он работает отдельно и обходу не мешает. Не включайте, если пользуетесь обычным VPN, " +
-                "в котором ZapretDroid добавлен в исключения, — тогда при включении обхода такой VPN будет отключён.", 12f))
-        col.addView(net)
+        val dnsFallback = Ui.toggle(this, "Запасной обычный DNS",
+            "Если шифрованный DNS заблокирован — использовать обычный. Без этого запросы никогда не уходят открыто, но сайты могут перестать открываться",
+            p.dnsPlainFallback)
+        val v6 = Ui.toggle(this, "IPv6", "Выключен по умолчанию: обход через IPv6 работает ненадёжно", p.ipv6Mode == "auto")
+        val hiddenVpn = Ui.toggle(this, "Не ждать VPN рабочего профиля",
+            "Не включайте, если пользуетесь обычным VPN, в котором ZapretDroid добавлен в исключения: при включении обхода такой VPN будет отключён",
+            p.ignoreHiddenVpn)
+        listOf(dnsFallback, v6, hiddenVpn).forEach { net.addView(it.view) }
+        adv.addView(net)
 
-        // ---- telegram ----
+        adv.addView(Ui.section(this, "Telegram"))
         val tg = Ui.card(this)
-        tg.addView(Ui.title(this, "Telegram (tg-ws-proxy)", 17f))
-        val tgOn = Ui.check(this, "Ускорять Telegram автоматически (через туннель)", p.tgEnabled)
-        tg.addView(tgOn)
-        tg.addView(Ui.text(this, "DC → IP для WebSocket (как --dc-ip в tg-ws-proxy):", 13f))
+        tg.addView(Ui.hint(this, "Адреса для прямого подключения (номер дата-центра:IP, как --dc-ip в tg-ws-proxy):"))
         val dc = Ui.edit(this, p.tgDcRedirects, Prefs.DEFAULT_DC)
         tg.addView(dc)
-        val cf = Ui.check(this, "Резерв через Cloudflare-прокси (как в tg-ws-proxy)", p.cfProxy)
-        tg.addView(cf)
-        tg.addView(Ui.text(this,
-            "Сообщения Telegram зашифрованы самим Telegram (MTProto); резервные узлы видят только зашифрованный поток.", 12f))
-        val mt = Ui.check(this, "Локальный MTProto-прокси (для ручной настройки в Telegram)", p.mtprotoEnabled)
-        tg.addView(mt)
-        tg.addView(Ui.text(this, "Порт MTProto-прокси:", 13f))
+        val cf = Ui.toggle(this, "Запасной путь через Cloudflare", "Используется, когда прямое подключение к Telegram закрыто (как в tg-ws-proxy)", p.cfProxy)
+        val cfPlain = Ui.toggle(this, "Запасной путь без TLS (порт 80)",
+            "Во многих мобильных сетях работает только он. Переписка остаётся зашифрованной самим Telegram; снаружи видно лишь, что это Telegram",
+            p.cfAllowPlain)
+        val mt = Ui.toggle(this, "Локальный MTProto-прокси", "Для ручной настройки прокси в Telegram; обычно не нужен", p.mtprotoEnabled)
+        listOf(cf, cfPlain, mt).forEach { tg.addView(it.view) }
+        tg.addView(Ui.hint(this, "Порт MTProto-прокси:"))
         val mtPort = Ui.edit(this, p.mtprotoPort.toString(), "1443", number = true)
         tg.addView(mtPort)
-        col.addView(tg)
+        if (p.mtprotoEnabled) tg.addView(Ui.softButton(this, "Добавить этот прокси в Telegram") { openTgLink(p) })
+        adv.addView(tg)
 
-        col.addView(Ui.button(this, "Сохранить") {
+        val ver = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
+        col.addView(Ui.hint(this, "ZapretDroid $ver · открытый исходный код, лицензия MIT").apply { gravity = android.view.Gravity.CENTER })
+
+        save = save@{
             val dnsOk = dns.text.toString().split(',', ' ', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
                 .all { Cidr.parseLiteral(it) != null }
-            if (!dnsOk) { Toast.makeText(this, "Некорректный DNS-сервер", Toast.LENGTH_SHORT).show(); return@button }
+            if (!dnsOk) { toast("Обычный DNS-сервер нужно указать IP-адресом"); return@save }
+            val dohText = dohUrls.text.toString().trim()
+            if (dohText.isNotEmpty() && DohServer.parseEndpoints(dohText).isEmpty()) {
+                toast("Серверы шифрованного DNS указываются так: https://8.8.8.8/dns-query"); return@save
+            }
             val dcText = dc.text.toString().trim()
             if (dcText.isNotEmpty() && TgConfig.parseDcRedirects(dcText).isEmpty()) {
-                Toast.makeText(this, "Формат DC → IP: 2:149.154.167.220,4:149.154.167.220", Toast.LENGTH_LONG).show(); return@button
+                toast("Формат адресов Telegram: 2:149.154.167.220,4:149.154.167.220"); return@save
             }
             val port = mtPort.text.toString().toIntOrNull()
-            if (port == null || port !in 1024..65535) {
-                Toast.makeText(this, "Порт должен быть 1024–65535", Toast.LENGTH_SHORT).show(); return@button
-            }
+            if (port == null || port !in 1024..65535) { toast("Порт должен быть от 1024 до 65535"); return@save }
+            val mode = modes[spinner.selectedItemPosition.coerceIn(0, modes.size - 1)]
             val customText = custom.text.toString().trim()
             val rejected = ByedpiConfig.sanitizeCustomArgs(ByedpiConfig.splitArgs(customText)).rejected
-            if (modes[spinner.selectedItemPosition] == "custom" && rejected.isNotEmpty()) {
-                Toast.makeText(this, "Недопустимые параметры: ${rejected.joinToString(" ")}. Разрешены только параметры стратегии " +
-                    "(--split, --disorder, --fake, --tlsrec, --oob…).", Toast.LENGTH_LONG).show()
-                return@button
+            if (mode == "custom" && rejected.isNotEmpty()) {
+                toast("Недопустимые параметры: ${rejected.joinToString(" ")}. Разрешены только параметры способа обхода " +
+                    "(--split, --disorder, --fake, --tlsrec, --oob…).")
+                return@save
             }
-            val oldDns = p.dnsServers + p.dohEnabled + p.dohEndpoints + p.dnsPlainFallback; val oldV6 = p.ipv6Mode; val oldTg = p.tgEnabled; val oldDc = p.tgDcRedirects
-            val oldCf = p.cfProxy; val oldMt = p.mtprotoEnabled; val oldPort = p.mtprotoPort
-            p.strategyMode = modes[spinner.selectedItemPosition]
+            if (mode == "custom" && customText.isEmpty()) { toast("Введите параметры byedpi или выберите другой способ"); return@save }
+
+            fun tunnelKey() = listOf(p.dnsServers, p.dohEnabled, p.dohEndpoints, p.dnsPlainFallback, p.ipv6Mode, p.tgEnabled,
+                p.tgDcRedirects, p.cfProxy, p.cfAllowPlain, p.mtprotoEnabled, p.mtprotoPort).joinToString("|")
+            val before = tunnelKey()
+            val hiddenChanged = p.ignoreHiddenVpn != hiddenVpn.isChecked
+            p.scope = scopes[(scopeGroup.checkedRadioButtonId - 200).coerceIn(0, scopes.size - 1)].first
+            p.strategyMode = mode
             p.customArgs = customText
             p.quicFake = quic.isChecked
             p.discordVoice = voice.isChecked
-            p.allHosts = all.isChecked
             p.healthChecks = health.isChecked
             p.userHosts = userHosts.text.toString()
             p.userExclude = userExcl.text.toString()
             p.autoUpdateLists = autoUpd.isChecked
             p.dnsServers = dns.text.toString().trim()
             p.dohEnabled = doh.isChecked
-            p.dohEndpoints = dohUrls.text.toString().trim()
+            p.dohEndpoints = dohText
             p.dnsPlainFallback = dnsFallback.isChecked
-            val hiddenChanged = p.ignoreHiddenVpn != hiddenVpn.isChecked
             p.ignoreHiddenVpn = hiddenVpn.isChecked
             p.ipv6Mode = if (v6.isChecked) "auto" else "off"
             p.tgEnabled = tgOn.isChecked
             p.tgDcRedirects = dcText
             p.cfProxy = cf.isChecked
+            p.cfAllowPlain = cfPlain.isChecked
             p.mtprotoEnabled = mt.isChecked
             p.mtprotoPort = port
-            val full = oldDns != p.dnsServers + p.dohEnabled + p.dohEndpoints + p.dnsPlainFallback || oldV6 != p.ipv6Mode || oldTg != p.tgEnabled || oldDc != p.tgDcRedirects ||
-                oldCf != p.cfProxy || oldMt != p.mtprotoEnabled || oldPort != p.mtprotoPort
-            if (full) Controller.reloadConfig() else Controller.reloadDesync()
+            if (before != tunnelKey()) Controller.reloadConfig() else Controller.reloadDesync()
             if (hiddenChanged) Controller.evaluate()
-            Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show()
+            toast("Сохранено")
             finish()
-        })
+        }
+    }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    private fun updateLists() {
+        Toast.makeText(this, "Обновляю списки…", Toast.LENGTH_SHORT).show()
+        val app = applicationContext
+        Thread({ safely("bg") {
+            val changed = ListUpdater.update(app)
+            if (changed) Controller.reloadDesync()
+            val ok = Prefs(app).lastListUpdate > System.currentTimeMillis() - 60_000
+            handler.post {
+                Toast.makeText(app, if (ok) "Списки обновлены" else "Не удалось обновить списки", Toast.LENGTH_SHORT).show()
+            }
+        } }, "lists-ui").apply { isDaemon = true; start() }
+    }
+
+    private fun openTgLink(p: Prefs) {
+        val secret = MtProtoProxyServer.parseSecret(p.mtprotoSecret) ?: return
+        val link = MtProtoProxyServer.linkFor(p.mtprotoPort, secret)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Telegram не установлен", Toast.LENGTH_SHORT).show()
+        }
     }
 }
