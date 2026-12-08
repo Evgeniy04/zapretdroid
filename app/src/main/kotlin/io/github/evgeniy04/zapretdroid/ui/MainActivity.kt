@@ -456,6 +456,9 @@ class MainActivity : Activity() {
     /** "Check and fix": the same self-repair the app runs on its own, started by hand. */
     private fun runCare() {
         if (Care.isRunning) { Toast.makeText(this, "Проверка уже идёт", Toast.LENGTH_SHORT).show(); return }
+        if (io.github.evgeniy04.zapretdroid.engine.Lab.isRunning) {
+            Toast.makeText(this, "Идёт лаборатория сети — проверка возможна после неё", Toast.LENGTH_LONG).show(); return
+        }
         val app = applicationContext
         Thread({ safely("bg") {
             val done = Care.run(app, deep = true)
@@ -477,6 +480,9 @@ class MainActivity : Activity() {
             else -> {
                 lines += when {
                     Health.sitesFine -> "Сайты: всё в порядке."
+                    Health.sitesOk < 0 -> "Сайты: движок обхода только что запущен заново, проверка ещё идёт. Результат появится на главном экране через несколько секунд."
+                    !io.github.evgeniy04.zapretdroid.engine.StrategyTester.lastMeasured ->
+                        "Сайты: не открываются, а подобрать способ обхода сейчас не получилось — не удалось узнать адреса проверочных сайтов (DNS не отвечает). Повторите проверку позже."
                     Health.sitesOk > 0 -> "Сайты: открываются не все. Подобран лучший из доступных способов; часть сайтов на этой сети может не работать."
                     else -> "Сайты: ни один способ обхода на этой сети не сработал. Попробуйте другую сеть или повторите позже — блокировки меняются."
                 }

@@ -15,7 +15,10 @@ import java.util.concurrent.TimeUnit
  * plus a HEAD request is made to the service itself; nothing is sent elsewhere.
  */
 object Probe {
-    /** Subset of zapret-discord-youtube utils/targets.txt relevant on a phone. */
+    /**
+     * Subset of zapret-discord-youtube utils/targets.txt relevant on a phone. The app itself
+     * takes its test names from [TestSites], a different one every time.
+     */
     val DEFAULT_TARGETS = listOf(
         "discord.com", "gateway.discord.gg", "cdn.discordapp.com",
         "www.youtube.com", "i.ytimg.com", "redirector.googlevideo.com",

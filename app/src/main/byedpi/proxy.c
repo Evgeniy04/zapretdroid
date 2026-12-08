@@ -1,10 +1,12 @@
 /*
  * ZapretDroid copy of byedpi proxy.c (MIT, (c) hufrea), upstream commit 97bdf6b,
- * with one addition marked "zapretdroid": UDP datagrams addressed to the virtual
+ * with changes marked "zapretdroid": UDP datagrams addressed to the virtual
  * DNS address (env ZD_DNS_FROM, port 53) are delivered to a loopback port
  * (env ZD_DNS_TO_PORT) where the app's DNS-over-HTTPS resolver listens, and the
- * replies are returned with the virtual address as their source.
- * When updating the byedpi submodule, re-apply the three marked hunks.
+ * replies are returned with the virtual address as their source; a failed
+ * connect is reported to the client at once; a failed re-connect closes the
+ * connection without a SOCKS error.
+ * When updating the byedpi submodule, re-apply every marked hunk (see UPDATING.md).
  */
 #include "proxy.h"
 
@@ -1093,6 +1095,8 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
 }
 
 
+#define ZD_REPLIED 0x5a44 /* zapretdroid: see the end of on_connect */
+
 int on_connect(struct poolhd *pool, struct eval *val, int et)
 {
     int error = 0;
@@ -1132,10 +1136,24 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
     if (!error && val->pair->buff) {
         return on_tunnel(pool, val, et);
     }
+    /* zapretdroid: a re-connect (the client was told "connected" long ago): nothing more
+     * may be written into the stream the client already uses for the site's data - neither
+     * a SOCKS error when the re-connect failed (the connection is just closed), nor a
+     * second "connected" reply when it succeeded before the client's first bytes.
+     * conn_state is not used for client events upstream; here it marks "reply sent". */
+    if (error && (val->pair->buff || val->pair->conn_state == ZD_REPLIED)) {
+        return -1;
+    }
+    if (!error && val->pair->conn_state == ZD_REPLIED) {
+        return 0;
+    }
     if (resp_error(val->pair->fd,
             error, val->pair->flag) < 0) {
         uniperror("send");
         return -1;
+    }
+    if (!error) {
+        val->pair->conn_state = ZD_REPLIED; /* zapretdroid */
     }
     return error ? -1 : 0;
 }

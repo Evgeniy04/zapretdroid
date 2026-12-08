@@ -22,7 +22,7 @@ class Engine(private val ctx: Context) {
     var bridge: TgBridge? = null; private set
     private var tgSocks: TgSocksServer? = null
     var mtproto: MtProtoProxyServer? = null; private set
-    var byedpi: ByedpiProcess? = null; private set
+    @Volatile var byedpi: ByedpiProcess? = null; private set
     val socksPort: Int get() = byedpi?.port ?: 0
     @Volatile private var v6Usable = false
     /** The network this engine was started on, and when (elapsed realtime). */
@@ -164,18 +164,24 @@ class Engine(private val ctx: Context) {
             // to Telegram works) belongs to the old network, and the connections it holds are
             // dead. A fresh engine is started behind the open tunnel; it takes the strategies
             // remembered for the new kind of network.
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (now - switchAskedAt < 20_000) return@safely
-            switchAskedAt = now
+            // Not more often than once in 20 s for the whole app. A change that comes sooner is
+            // not dropped: it waits for its turn and looks again whether it is still needed.
+            val wait = 20_000 - (android.os.SystemClock.elapsedRealtime() - switchAskedAt)
+            if (wait > 0) {
+                Thread.sleep(wait)
+                if (byedpi == null || io.github.evgeniy04.zapretdroid.Controller.engine !== this || !onOtherNetwork()) return@safely
+            }
+            synchronized(Companion) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - switchAskedAt < 20_000) return@safely
+                switchAskedAt = now
+            }
             val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
             AppLog.i("engine", "сеть сменилась (${EngineFiles.netKey} → $key) — движок запускается заново")
             Health.reset()
             io.github.evgeniy04.zapretdroid.Controller.reloadDesync()
         } }, "net-switch").apply { isDaemon = true; start() }
     }
-    /** When a fresh engine was last asked for because of a new network (elapsed realtime). */
-    @Volatile private var switchAskedAt = -60_000L
-
     @Synchronized
     fun stop() {
         if (byedpi != null) lastStopAt = android.os.SystemClock.elapsedRealtime()
@@ -193,5 +199,11 @@ class Engine(private val ctx: Context) {
         @Volatile private var lastNet = ""
         @Volatile private var lastNetwork: android.net.Network? = null
         @Volatile private var lastStopAt = 0L
+        /**
+         * When a fresh engine was last asked for because of a new network (elapsed realtime).
+         * Shared by all engines: a network that flaps every few seconds must not restart the
+         * engine every time - the watchdog looks again half a minute later.
+         */
+        @Volatile private var switchAskedAt = -60_000L
     }
 }

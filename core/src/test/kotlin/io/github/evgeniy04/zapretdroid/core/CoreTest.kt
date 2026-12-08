@@ -4,6 +4,8 @@ import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.dpi.ChainPicker
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
+import io.github.evgeniy04.zapretdroid.core.dpi.RawTls
+import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_SMART
@@ -368,5 +370,68 @@ class CoreTest {
         val parts = sp.split(hdr, hdr)
         assertEquals(1, parts.size) // passed through, nothing buffered
         assertEquals(1, sp.split(ByteArray(10), ByteArray(10)).size)
+    }
+
+    /** Walks a ClientHello record the way a server does; returns the extension types in order. */
+    private fun parseHello(rec: ByteArray): List<Int> {
+        assertEquals(0x16, rec[0].toInt())
+        val recLen = ((rec[3].toInt() and 0xff) shl 8) or (rec[4].toInt() and 0xff)
+        assertEquals(rec.size - 5, recLen)
+        assertEquals(1, rec[5].toInt())
+        val hsLen = ((rec[6].toInt() and 0xff) shl 16) or ((rec[7].toInt() and 0xff) shl 8) or (rec[8].toInt() and 0xff)
+        assertEquals(rec.size - 9, hsLen)
+        var p = 9 + 2 + 32
+        p += 1 + rec[p]
+        p += 2 + (((rec[p].toInt() and 0xff) shl 8) or (rec[p + 1].toInt() and 0xff))
+        p += 1 + rec[p]
+        val extLen = ((rec[p].toInt() and 0xff) shl 8) or (rec[p + 1].toInt() and 0xff)
+        p += 2
+        assertEquals(rec.size, p + extLen)
+        val types = ArrayList<Int>()
+        while (p < rec.size) {
+            types += ((rec[p].toInt() and 0xff) shl 8) or (rec[p + 1].toInt() and 0xff)
+            p += 4 + (((rec[p + 2].toInt() and 0xff) shl 8) or (rec[p + 3].toInt() and 0xff))
+        }
+        assertEquals(rec.size, p)
+        return types
+    }
+
+    @Test fun rawClientHello() {
+        val h = RawTls.clientHello("www.example.org")
+        val types = parseHello(h)
+        assertEquals(0, types.first())
+        assertTrue(51 in types && 43 in types)
+        val at = RawTls.sniOffset(h, "www.example.org")
+        assertTrue(at > 0)
+        assertEquals("www.example.org", String(h, at, 15, Charsets.US_ASCII))
+        // without a name: no server_name extension, nothing else changes
+        assertTrue(0 !in parseHello(RawTls.clientHello(null)))
+        // padded: exactly the asked length, still well-formed
+        val big = RawTls.clientHello("www.example.org", 2000)
+        assertEquals(2000, big.size)
+        assertTrue(21 in parseHello(big))
+        // two records carry the same handshake bytes
+        val two = RawTls.twoRecords(h, at + 7)
+        val l1 = ((two[3].toInt() and 0xff) shl 8) or (two[4].toInt() and 0xff)
+        assertEquals(at + 7 - 5, l1)
+        assertEquals(0x16, two[5 + l1].toInt())
+        val joined = two.copyOfRange(5, 5 + l1) + two.copyOfRange(10 + l1, two.size)
+        assertContentEquals(h.copyOfRange(5, h.size), joined)
+        // every technique sends exactly the greeting, whatever the pieces
+        for (t in RawTls.TECHNIQUES) {
+            val sent = t.build(h, at, 15).fold(ByteArray(0)) { a, p -> a + p.data }
+            if (t.id.startsWith("tlsrec")) assertEquals(h.size + 5, sent.size) else assertContentEquals(h, sent)
+        }
+    }
+
+    @Test fun testSitesRotate() {
+        val k = TestSites.YOUTUBE
+        val seen = (1..k.names.size).map { k.next() }.toSet()
+        assertEquals(k.names.toSet(), seen)
+        assertEquals(TestSites.DISCORD, TestSites.kindOf("gateway.discord.gg"))
+        assertNull(TestSites.kindOf("example.com"))
+        // no name belongs to two kinds
+        val all = TestSites.ALL.flatMap { it.names }
+        assertEquals(all.size, all.toSet().size)
     }
 }

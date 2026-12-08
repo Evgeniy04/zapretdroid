@@ -201,8 +201,9 @@ class GuardService : Service() {
             handler.postDelayed(this, HEALTH_INTERVAL)
             if (!prefs.healthChecks || !Controller.vpnUp) return
             val tick: Runnable = this
-            if (Care.isRunning) {
-                // A check is in flight (maybe for the previous network): come back when it is over.
+            if (Care.isRunning || io.github.evgeniy04.zapretdroid.engine.Lab.isRunning) {
+                // A check is in flight (maybe for the previous network), or the lab is measuring
+                // the network and must not be disturbed: come back when it is over.
                 handler.removeCallbacks(tick)
                 handler.postDelayed(tick, 20_000)
                 return

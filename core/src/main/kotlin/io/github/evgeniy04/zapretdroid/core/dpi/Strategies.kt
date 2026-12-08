@@ -106,10 +106,39 @@ object Strategies {
             "oob_splits", "OOB + два split", "Т2 / МегаФон, 2025",
             listOf("--oob", "1", "--split", "4", "--split", "6"),
         ),
+        // --- One idea each, as few packets as possible. On mobile networks the equipment is
+        // reported to allow a foreign address only a handful of packets before it looks closer,
+        // and long ladders spend them before the handshake is over. ---
+        Strategy(
+            "split_sni_mid", "Разрез посреди имени", "простейший split",
+            listOf("--split", "0+sm"),
+        ),
+        Strategy(
+            "tlsrec_sni_mid", "TLS-запись посреди имени", "простейший tlsrec",
+            listOf("--tlsrec", "0+sm"),
+        ),
+        Strategy(
+            "oob_sni_mid", "Срочный байт посреди имени", "простейший oob",
+            listOf("--oob", "0+sm"),
+        ),
+        // The filter on a mobile network sits two to four hops away, and so may the nearest
+        // cache of the site: a fake that lives 5-8 hops reaches the real server and breaks the
+        // connection. These die sooner.
+        Strategy(
+            "fake_ttl3", "Fake, живущий 3 узла", "SIMPLE FAKE для близкого фильтра",
+            listOf("--fake", "-1", "--ttl", "3", "--fake-tls-mod", "rand", "--fake-sni", "www.google.com"),
+        ),
+        Strategy(
+            "fake_md5_vk", "Fake с разрешённым именем + md5sig", "fake с именем из «белого» набора",
+            listOf("--fake", "-1", "--fake-sni", "vk.com", "--fake-tls-mod", "rand", "--md5sig"),
+        ),
     )
 
-    /** Order used before the tester has produced any result. */
-    val defaultChain = listOf("oob_tlsrec_end", "fake_sni_disorder", "disorder_sni", "ladder")
+    /**
+     * Order used before the tester has produced any result: the pair reported from the largest
+     * number of mobile operators in 2026, cheap first.
+     */
+    val defaultChain = listOf("oob_tlsrec_end", "fake_sni_disorder")
 
     fun byId(id: String): Strategy? = all.firstOrNull { it.id == id }
 }

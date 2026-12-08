@@ -50,7 +50,8 @@
         <activity android:name=".ui.AppsActivity" android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard" />
         <activity android:name=".ui.LogActivity" android:exported="false" />
-        <activity android:name=".ui.DiagActivity" android:exported="false" />
+        <activity android:name=".ui.DiagActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard" />
 
         <service
             android:name=".vpn.ZapretVpnService"

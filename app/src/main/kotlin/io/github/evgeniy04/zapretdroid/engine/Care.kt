@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.evgeniy04.zapretdroid.AppLog
 import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Prefs
+import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
 import io.github.evgeniy04.zapretdroid.core.net.NetCheck
 import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
 import io.github.evgeniy04.zapretdroid.vpn.NetUtil
@@ -40,6 +41,9 @@ object Care {
 
     /** Blocking. [deep] = the user asked: re-tune even if things look fine. False if already running. */
     fun run(ctx: Context, deep: Boolean): Boolean {
+        // The lab measures the network on its own; a search for a strategy in the middle of it
+        // would spoil both.
+        if (Lab.isRunning) return false
         if (!running.compareAndSet(false, true)) return false
         try {
             check(ctx.applicationContext, deep)
@@ -50,8 +54,12 @@ object Care {
         return true
     }
 
-    /** [again] = a re-check after a re-tune may follow (once). */
-    private fun check(ctx: Context, deep: Boolean, again: Boolean = true) {
+    /**
+     * [left] = how many more times the check may start over after replacing the engine (a fresh
+     * engine as a cure, then a new strategy, then the look at the result).
+     */
+    private fun check(ctx: Context, deep: Boolean, left: Int = 2) {
+        val again = left > 0
         val prefs = Prefs(ctx)
         if (!NetUtil.hasInternet(ctx)) { Health.net(Health.Net.NO_INTERNET); Health.checked(); return }
         val e = Controller.engine
@@ -62,7 +70,7 @@ object Care {
         // on its way): everything below would measure the wrong thing. A fresh engine first.
         if (e.onOtherNetwork()) {
             Controller.onNetworkChanged()
-            if (again && waitForNewEngine(e)) check(ctx, deep, again = false)
+            if (again && waitForNewEngine(e)) check(ctx, deep, left - 1)
             return
         }
         val key = NetUtil.networkKey(ctx)
@@ -108,7 +116,7 @@ object Care {
                 Health.busy("Проверяю движок обхода…")
                 val doh = e.doh
                 val resolve: ((String) -> java.net.InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-                val c = StrategyTester.control(ctx, first, StrategyTester.QUICK, resolve)
+                val c = StrategyTester.control(ctx, first, TestSites.pick(TestSites.QUICK).map { it.second }, resolve)
                 if (stale()) return
                 if (c != null) {
                     val cok = c.count { it.ok }
@@ -117,14 +125,20 @@ object Care {
                         lastRepairAt = nowMs
                         AppLog.w("care", "способ обхода рабочий, а движок сайты не открывает — движок запускается заново")
                         // What the engine said last, for the report: after the restart it is gone.
-                        e.byedpi?.lastLines()?.takeLast(6)?.forEach { AppLog.i("care", "byedpi до перезапуска: $it") }
+                        // (The time of a line would be taken for an address by the log's mask: dots instead of colons.)
+                        e.byedpi?.lastLines()?.takeLast(6)?.forEach { l ->
+                            val t = l.take(8)
+                            val shown = if (Regex("\\d\\d:\\d\\d:\\d\\d").matches(t)) t.replace(':', '.') + l.drop(8) else l
+                            AppLog.i("care", "byedpi до перезапуска: $shown")
+                        }
                         Health.busy("Перезапускаю движок обхода…")
                         Controller.reloadDesync()
                         if (waitForNewEngine(e)) {
-                            check(ctx, deep = false, again = false)
-                            // A fresh engine that does not open the sites either: restarting it
-                            // again and again would only keep cutting connections.
-                            if (!Health.sitesFine) lastRepairAt = nowMs + REPAIR_BACKOFF_MS
+                            check(ctx, deep = false, left = left - 1)
+                            // A fresh engine that does not open the sites either (measured, not
+                            // "no result"): restarting it again and again would only keep
+                            // cutting connections.
+                            if (Health.sitesOk >= 0 && !Health.sitesFine) lastRepairAt = nowMs + REPAIR_BACKOFF_MS
                         }
                         return
                     }
@@ -143,10 +157,14 @@ object Care {
         val due = deep || neverTested || System.currentTimeMillis() - prefs.lastAutoTestAt(key) >= RETEST_EVERY_MS
         if (auto && due && (!fine || deep)) {
             if (neverTested && !deep) AppLog.i("care", "сайты не открываются — подбираю способ обхода для этой сети")
+            val lastTest = prefs.lastAutoTestAt(key)
             prefs.setLastAutoTestAt(key, System.currentTimeMillis())
             val before = EngineFiles.chain(prefs)
             Health.busy("Подбираю способ обхода…")
-            StrategyTester.run(ctx) { Health.busy(it) }
+            val rep = StrategyTester.run(ctx) { Health.busy(it) }
+            // A search that could not measure anything (no addresses of the test sites yet, the
+            // temporary byedpi did not start) is not a search: the next check may try again.
+            if (rep == null || rep.baseline.tried.isEmpty()) prefs.setLastAutoTestAt(key, lastTest)
             if (stale()) return
             if (EngineFiles.chain(prefs) != before) {
                 AppLog.i("care", "найден новый способ обхода: ${EngineFiles.describe(prefs)}")
@@ -155,7 +173,7 @@ object Care {
                 // verdict shown to the user must be about what is running now.
                 Health.busy("Применяю новый способ обхода…")
                 Controller.reloadDesync()
-                if (waitForNewEngine(e) && again) check(ctx, deep = false, again = false)
+                if (again && waitForNewEngine(e)) check(ctx, deep = false, left = left - 1)
                 return
             }
         }

@@ -18,6 +18,7 @@ import io.github.evgeniy04.zapretdroid.AppLog
 import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.Probe
+import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
 import io.github.evgeniy04.zapretdroid.core.net.DohServer
 import io.github.evgeniy04.zapretdroid.core.net.Net
 import io.github.evgeniy04.zapretdroid.core.net.NetCheck
@@ -50,11 +51,20 @@ import java.util.concurrent.atomic.AtomicBoolean
  * addresses of the device and no browsing data - only the fixed test targets listed below.
  */
 class DiagActivity : Activity() {
-    private val handler = Handler(Looper.getMainLooper())
-    private val report = StringBuilder()
-    private val running = AtomicBoolean(false)
+    /**
+     * The report and the "busy" flag belong to the process, not to one screen: a check runs for
+     * minutes, and the screen may be turned, left and opened again meanwhile. Whichever screen
+     * is open shows what has been written so far.
+     */
+    companion object {
+        private val handler = Handler(Looper.getMainLooper())
+        private val report = StringBuilder()
+        private val running = AtomicBoolean(false)
+        @Volatile private var current: DiagActivity? = null
+    }
     private lateinit var tv: TextView
     private lateinit var runBtn: TextView
+    private lateinit var labBtn: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +76,14 @@ class DiagActivity : Activity() {
                 "адресам и к DNS-серверам из настроек. Имена тестовых сайтов при проверке «без обхода» узнаются через DNS сети."))
         runBtn = Ui.button(this, "Запустить проверку") { start() }
         col.addView(runBtn)
+        col.addView(Ui.spacer(this, 8))
+        col.addView(Ui.hint(this,
+            "Лаборатория сети — серия опытов, которая показывает, как устроена фильтрация в этой сети: блокируется имя " +
+                "сайта или адрес, какие приёмы проходят, далеко ли фильтр, запоминает ли он попытки, сколько данных " +
+                "пропускает. Идёт 5–10 минут (в плохой сети до 15), результат дописывается к отчёту. Запускайте её " +
+                "после обычной проверки, в той сети, где сайты не открываются, и не гасите экран, пока она идёт."))
+        labBtn = Ui.softButton(this, "Лаборатория сети") { startLab() }
+        col.addView(labBtn)
         col.addView(Ui.softButton(this, "Скопировать отчёт") {
             val text = synchronized(report) { report.toString() }
             getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText("zapretdroid", text))
@@ -76,22 +94,61 @@ class DiagActivity : Activity() {
         col.addView(Ui.card(this).apply { addView(tv) })
     }
 
+    override fun onStart() {
+        super.onStart()
+        // A check started from an earlier copy of this screen may still be running; the screen
+        // that is visible is the one that shows it.
+        current = this
+        tv.text = synchronized(report) { report.toString() }
+        buttons(!running.get())
+    }
+
+    override fun onDestroy() {
+        if (current === this) current = null
+        super.onDestroy()
+    }
+
     private fun line(s: String = "") {
         val text = synchronized(report) { report.append(s).append('\n'); report.toString() }
-        handler.post { tv.text = text }
+        handler.post { current?.tv?.text = text }
     }
 
     private fun start() {
         if (!running.compareAndSet(false, true)) return
-        runBtn.isEnabled = false
-        runBtn.alpha = 0.5f
+        buttons(false)
         synchronized(report) { report.setLength(0) }
         val app = applicationContext
         Thread({
             safely("diag") { runAll(app) }
             running.set(false)
-            handler.post { runBtn.isEnabled = true; runBtn.alpha = 1f }
+            handler.post { current?.buttons(true) }
         }, "diag").apply { isDaemon = true; start() }
+    }
+
+    private fun buttons(on: Boolean) {
+        for (b in listOf(runBtn, labBtn)) { b.isEnabled = on; b.alpha = if (on) 1f else 0.5f }
+    }
+
+    /** The lab adds its findings to the report that is already on the screen. */
+    private fun startLab() {
+        if (!running.compareAndSet(false, true)) return
+        buttons(false)
+        val app = applicationContext
+        Thread({
+            safely("lab") {
+                if (synchronized(report) { report.isNotEmpty() }) line()
+                if (busy()) {
+                    line("Приложение сейчас само проверяет сеть — жду, пока закончит (до пяти минут)…")
+                    val until = android.os.SystemClock.elapsedRealtime() + 300_000
+                    while (busy() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(500)
+                }
+                // Two things measuring the same network at once would spoil each other's results.
+                if (busy()) line("Приложение всё ещё занято проверкой или подбором способа обхода. Запустите лабораторию чуть позже.")
+                else if (!io.github.evgeniy04.zapretdroid.engine.Lab.run(app) { line(it) }) line("Лаборатория уже идёт.")
+            }
+            running.set(false)
+            handler.post { current?.buttons(true) }
+        }, "lab").apply { isDaemon = true; start() }
     }
 
     private class Res(val ok: Boolean, val ms: Long, val note: String)
@@ -168,25 +225,32 @@ class DiagActivity : Activity() {
     }
 
     /**
-     * Opens [hosts] through the running engine and prints one line per site. The first
-     * connection to a site may take the engine a few tries; what matters is whether the site
-     * opens after that, so what failed is tried once more. Returns the sites that did not open.
+     * Opens one site of each kind through the running engine and prints one line per site. The
+     * first connection to a site may take the engine a few tries; what matters is whether the
+     * site opens after that, so a kind that failed is tried once more - on another name of the
+     * kind ([sameNames]: on the same name, when the point is that very name). Returns the kinds
+     * that did not open.
      */
-    private fun throughEngine(e: io.github.evgeniy04.zapretdroid.engine.Engine, port: Int, hosts: List<String>): List<String> {
+    private fun throughEngine(
+        e: io.github.evgeniy04.zapretdroid.engine.Engine, port: Int,
+        picks: List<Pair<TestSites.Kind, String>>, sameNames: Boolean = false,
+    ): List<TestSites.Kind> {
         val doh = e.doh
         val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-        val first = Probe.checkAll(port, hosts, 9000, resolve)
-        val again = first.filter { !it.ok }.map { it.host }
-        val second = if (again.isEmpty()) emptyMap() else Probe.checkAll(port, again, 9000, resolve).associateBy { it.host }
-        val failed = ArrayList<String>()
-        for (r in first) {
-            val s = second[r.host]
+        val first = Probe.checkAll(port, picks.map { it.second }, 9000, resolve)
+        val retry = picks.filterIndexed { i, _ -> !first[i].ok }.map { (k, h) -> k to (if (sameNames) h else k.next()) }
+        val second = if (retry.isEmpty()) emptyList() else Probe.checkAll(port, retry.map { it.second }, 9000, resolve)
+        val failed = ArrayList<TestSites.Kind>()
+        picks.forEachIndexed { i, (k, h) ->
+            val r = first[i]
+            val j = retry.indexOfFirst { it.first === k }
+            val s2 = if (j >= 0) second[j] else null
             when {
-                r.ok -> show(r.host, Res(true, r.ms, ""))
-                s != null && s.ok -> show(r.host, Res(true, s.ms, "со второй попытки (первая: ${r.ms} мс, ${stage(r)})"))
+                r.ok -> show(h, Res(true, r.ms, ""))
+                s2 != null && s2.ok -> show(h, Res(true, s2.ms, "со второй попытки${if (sameNames) "" else " (${retry[j].second})"}; первая: ${r.ms} мс, ${stage(r)}"))
                 else -> {
-                    failed += r.host
-                    show(r.host, Res(false, (s ?: r).ms, stage(s ?: r) + if (s != null) "; первая попытка: ${r.ms} мс, ${stage(r)}" else ""))
+                    failed += k
+                    show(h, Res(false, (s2 ?: r).ms, stage(s2 ?: r) + if (s2 != null) "; первая попытка: ${r.ms} мс, ${stage(r)}" else ""))
                 }
             }
         }
@@ -206,7 +270,8 @@ class DiagActivity : Activity() {
 
     /** The app is busy re-tuning or replacing the engine: a report made now would describe a moving target. */
     private fun busy() = io.github.evgeniy04.zapretdroid.engine.Care.isRunning ||
-        io.github.evgeniy04.zapretdroid.engine.StrategyTester.isRunning || ZapretVpnService.reloading
+        io.github.evgeniy04.zapretdroid.engine.StrategyTester.isRunning || ZapretVpnService.reloading ||
+        io.github.evgeniy04.zapretdroid.engine.Lab.isRunning
 
     private fun runAll(ctx: android.content.Context) {
         val prefs = Prefs(ctx)
@@ -295,7 +360,6 @@ class DiagActivity : Activity() {
         // First of all, before anything in this report touches the blocked sites without a bypass.
         line()
         line("== Сайты через обход (byedpi) ==")
-        val targets = Probe.DEFAULT_TARGETS + Probe.EXTRA_TARGETS
         // The engine may have been replaced while this report was being made (new strategy,
         // another network): the check is about the one that is running now.
         if (busy()) {
@@ -307,7 +371,12 @@ class DiagActivity : Activity() {
         val port = if (Controller.vpnUp) now?.socksPort ?: 0 else 0
         if (port <= 0 || now == null) line("[-] обход не запущен")
         else {
-            val failed = throughEngine(now, port, targets)
+            // With "only the listed sites" the engine leaves every other site alone by design:
+            // such sites are not part of this check.
+            val listOnly = prefs.scope == io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
+            val kinds = if (listOnly) TestSites.ALL.filter { it !in TestSites.UNLISTED } else TestSites.ALL
+            if (listOnly) line("(${TestSites.UNLISTED.joinToString(", ") { it.id }} не проверяются: в настройках выбран охват «только сайты из списков»)")
+            val failed = throughEngine(now, port, TestSites.pick(kinds))
             // What did not open: is it the strategy or the running engine? The same sites through
             // a separate byedpi that knows only the first strategy and remembers nothing.
             val first = if (EngineFiles.customArgs(prefs) == null) EngineFiles.chain(prefs).firstOrNull() else null
@@ -315,7 +384,8 @@ class DiagActivity : Activity() {
                 line("-- контроль: те же сайты через отдельный, только что запущенный byedpi с одним способом «${first.title}» --")
                 val doh = now.doh
                 val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
-                val c = StrategyTester.control(ctx, first, failed, resolve, 9000)
+                // Other names of the same kinds: the ones above were just asked for twice.
+                val c = StrategyTester.control(ctx, first, failed.map { it.next() }, resolve, 9000)
                 if (c == null) line("[-] отдельный byedpi не запустился")
                 else {
                     for (r in c) show(r.host, Res(r.ok, r.ms, if (r.ok) "" else stage(r)))
@@ -327,6 +397,25 @@ class DiagActivity : Activity() {
                     })
                 }
             }
+        }
+
+        // ---- how much data gets through ----
+        // "The site opens" above means the first bytes of the answer arrived. Some networks let
+        // a foreign address send only the first kilobytes and then go silent.
+        line()
+        line("== Данные через обход ==")
+        val dPort = if (Controller.vpnUp) Controller.engine?.socksPort ?: 0 else 0
+        if (dPort <= 0) line("[-] обход не запущен")
+        else {
+            val doh = Controller.engine?.doh
+            // Without the app's own DNS the system resolver is asked - only where the settings
+            // allow a name to go out in clear text, and only for an IPv4 address.
+            val plainAllowed = !prefs.dohEnabled || prefs.dnsPlainFallback
+            val resolve: (String) -> InetAddress? = { h ->
+                doh?.lookup(h)?.firstOrNull()
+                    ?: if (doh == null && plainAllowed) runCatching { InetAddress.getAllByName(h).firstOrNull { it is java.net.Inet4Address } }.getOrNull() else null
+            }
+            for (h in listOf("www.youtube.com", "discord.com")) line("    $h: " + io.github.evgeniy04.zapretdroid.engine.Lab.fetch(h, dPort, resolve))
         }
 
         // ---- kind of network ----
@@ -395,6 +484,8 @@ class DiagActivity : Activity() {
         // ---- blocked services ----
         line()
         line("== Сайты без обхода ==")
+        val plainPicks = TestSites.pick(TestSites.ALL)
+        val targets = plainPicks.map { it.second }
         val pool = Executors.newFixedThreadPool(targets.size)
         try {
             val fs = pool.invokeAll(targets.map { h ->
@@ -417,7 +508,7 @@ class DiagActivity : Activity() {
         if (laterPort <= 0) line("[-] обход не запущен")
         else {
             if (later !== engine) line("(движок за время проверки был запущен заново)")
-            throughEngine(later!!, laterPort, StrategyTester.QUICK)
+            throughEngine(later!!, laterPort, plainPicks.filter { it.first in TestSites.QUICK }, sameNames = true)
         }
 
         // ---- log ----
