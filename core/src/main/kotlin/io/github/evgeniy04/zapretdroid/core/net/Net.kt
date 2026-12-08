@@ -24,6 +24,15 @@ object Net {
     @Volatile
     var resolver: ((String) -> InetAddress?)? = null
 
+    /**
+     * Monotonic milliseconds for cool-downs and time-outs. The JVM's nanoTime stands still while
+     * an Android device is in deep sleep, so the app replaces this with a clock that keeps going.
+     */
+    @Volatile
+    var clock: () -> Long = { System.nanoTime() / 1_000_000 }
+
+    fun now(): Long = clock()
+
     fun resolve(host: String): InetAddress {
         Cidr.parseLiteral(host)?.let { return InetAddress.getByAddress(it) }
         val r = resolver ?: return InetAddress.getByName(host)

@@ -115,14 +115,18 @@ class MainActivity : Activity() {
             // The activity is exported, so this extra may come from any app. It is honoured only
             // when the Controller itself is waiting for consent - it can neither switch the
             // bypass on nor make us take over somebody else's VPN.
-            if (prefs.enabled && Controller.state == State.NEED_CONSENT) requestConsentOrStart()
+            if (prefs.enabled && Controller.state == State.NEED_CONSENT) requestConsentOrStart(byUser = false)
         }
     }
 
+    /** Was the consent dialog opened by a tap inside this screen (and not by an intent, which any app can send)? */
+    private var consentByUser = false
+
     /** Asks for the VPN consent, but never while another VPN is up (prepare() would disconnect it). */
-    private fun requestConsentOrStart() {
+    private fun requestConsentOrStart(byUser: Boolean) {
         if (Controller.foreignVpnNow()) { Controller.evaluate(); return }
         val consent = prepareVpn() ?: return
+        consentByUser = byUser
         if (consent.intent != null) {
             try { startActivityForResult(consent.intent, REQ_VPN_RESUME) } catch (e: ActivityNotFoundException) {
                 Toast.makeText(this, "На устройстве нет поддержки VPN", Toast.LENGTH_LONG).show()
@@ -354,7 +358,7 @@ class MainActivity : Activity() {
     private fun onToggle() {
         if (prefs.enabled) {
             when (Controller.state) {
-                State.NEED_CONSENT -> { requestConsentOrStart(); return }
+                State.NEED_CONSENT -> { requestConsentOrStart(byUser = true); return }
                 State.REVOKED -> Controller.enable()
                 else -> Controller.disable("выключено пользователем")
             }
@@ -408,8 +412,13 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) afterConsent()
             else Toast.makeText(this, "Без этого разрешения обход работать не сможет", Toast.LENGTH_LONG).show()
         } else if (requestCode == REQ_VPN_RESUME) {
-            // Saying no to the system dialog is how the bypass is switched off from this state.
-            if (resultCode == RESULT_OK) Controller.evaluate() else Controller.disable("разрешение на VPN не дано")
+            // Saying no to the system dialog is how the bypass is switched off from this state -
+            // but only if the user opened the dialog here. A dialog another app made appear
+            // must not be a way to switch the bypass off.
+            if (resultCode == RESULT_OK) Controller.evaluate()
+            else if (consentByUser) Controller.disable("разрешение на VPN не дано")
+            else Toast.makeText(this, "Без этого разрешения обход работать не сможет", Toast.LENGTH_LONG).show()
+            consentByUser = false
         }
         noticeKey = ""
         refresh()

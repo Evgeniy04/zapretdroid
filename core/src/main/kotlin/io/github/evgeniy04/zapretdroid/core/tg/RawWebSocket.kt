@@ -20,9 +20,9 @@ class RawWebSocket private constructor(private val sock: Socket) {
     private val writeLock = java.util.concurrent.locks.ReentrantLock()
     @Volatile var closed = false
         private set
-    val createdAt = System.nanoTime()
+    private val createdAt = Net.now()
 
-    fun ageMs() = (System.nanoTime() - createdAt) / 1_000_000
+    fun ageMs() = Net.now() - createdAt
 
     fun send(data: ByteArray) = sendBatch(listOf(data))
 
@@ -115,6 +115,15 @@ class RawWebSocket private constructor(private val sock: Socket) {
                 try { runCatching { writeFrame(OP_CLOSE, ByteArray(0)); output.flush() } } finally { writeLock.unlock() }
             }
         }
+        closeQuietly(sock)
+    }
+
+    /**
+     * Closes without the goodbye frame, so it never waits for a peer that has stopped reading
+     * (for callers that must not block, such as timers).
+     */
+    fun abort() {
+        closed = true
         closeQuietly(sock)
     }
 

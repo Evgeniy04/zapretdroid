@@ -16,7 +16,9 @@ import io.github.evgeniy04.zapretdroid.core.tg.MsgSplitter
 import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.core.tg.Obfs
 import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
+import io.github.evgeniy04.zapretdroid.core.tg.TgConfig
 import io.github.evgeniy04.zapretdroid.core.tg.TgProbe
+import io.github.evgeniy04.zapretdroid.core.tg.WsPool
 import java.security.MessageDigest
 import java.util.Random
 import javax.crypto.Cipher
@@ -217,7 +219,56 @@ class CoreTest {
         // ... until it goes silent
         CfProxy.reportDead(2, good)
         assertNull(CfProxy.lastChoice(2))
+        // a verdict that belongs to the previous network is ignored
+        val before = CfProxy.epoch()
         CfProxy.reset()
+        CfProxy.reportAlive(2, good, before)
+        assertNull(CfProxy.lastChoice(2))
+        CfProxy.reportAlive(2, good, CfProxy.epoch())
+        CfProxy.reportDead(2, good, before)
+        assertEquals(good, CfProxy.lastChoice(2))
+        CfProxy.reset()
+    }
+
+    @Test fun poolIgnoresVerdictsOfAnotherNetwork() {
+        val pool = WsPool(TgConfig(poolSize = 0))
+        val gen = pool.generation()
+        pool.reset()
+        assertTrue(pool.generation() != gen)
+        assertTrue(!pool.reportDead(2, media = false, test = false, gen = gen))
+        assertTrue(!pool.routeDown(2, media = false, test = false))
+        assertTrue(pool.reportDead(2, media = false, test = false, gen = pool.generation()))
+        assertTrue(pool.routeDown(2, media = false, test = false))
+        // a session that started before the route was found dead proves nothing about it now
+        pool.reportAlive(2, false, false, pool.clock() - 60_000, pool.generation())
+        assertTrue(pool.routeDown(2, media = false, test = false))
+        pool.reportAlive(2, false, false, pool.clock() + 1, pool.generation())
+        assertTrue(!pool.routeDown(2, media = false, test = false))
+        pool.shutdown()
+    }
+
+    @Test fun dnsServfail() {
+        val q = DohServer.buildQuery("Slow.Example.com")!!
+        val r = DohServer.servfail(q)!!
+        assertEquals(q.size, r.size)                       // header + the question, nothing else
+        assertEquals(q[0], r[0]); assertEquals(q[1], r[1])  // same transaction id
+        assertEquals(0x81, r[2].toInt() and 0xFF)           // a response, recursion desired kept
+        assertEquals(2, r[3].toInt() and 0x0F)              // SERVFAIL
+        assertTrue(DohServer.parseA(r).isEmpty())
+        // a reply is never answered, rubbish gets a bare header
+        assertNull(DohServer.servfail(r))
+        val junk = ByteArray(20) { 0x7F }.also { it[2] = 0 }
+        assertEquals(12, DohServer.servfail(junk)!!.size)
+        assertNull(DohServer.questionKey(junk))
+        // the same question, whatever the letter case and the transaction id
+        assertEquals(DohServer.questionKey(q), DohServer.questionKey(DohServer.buildQuery("slow.example.COM")!!))
+        assertTrue(DohServer.questionKey(q) != DohServer.questionKey(DohServer.buildQuery("other.example.com")!!))
+        // names are grouped by the zone they live in
+        fun zone(n: String) = DohServer.zoneOf(DohServer.buildQuery(n)!!)
+        assertEquals("example.com", zone("a1.b.Example.com"))
+        assertEquals("example.co.uk", zone("x.example.co.uk"))
+        assertNull(zone("example.com"))
+        assertNull(DohServer.zoneOf(junk))
     }
 
     @Test fun chainPicker() {

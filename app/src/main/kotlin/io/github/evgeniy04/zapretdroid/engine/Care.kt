@@ -33,11 +33,14 @@ object Care {
         return true
     }
 
-    private fun check(ctx: Context, deep: Boolean) {
+    /** [again] = a re-check after a re-tune may follow (once). */
+    private fun check(ctx: Context, deep: Boolean, again: Boolean = true) {
         val prefs = Prefs(ctx)
         if (!NetUtil.hasInternet(ctx)) { Health.net(Health.Net.NO_INTERNET); return }
         val e = Controller.engine
-        if (e == null || !Controller.vpnUp) return
+        // While the engine is being replaced there is nothing to measure; the check that follows
+        // every start comes soon enough.
+        if (e == null || !Controller.vpnUp || io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService.reloading) return
         val key = NetUtil.networkKey(ctx)
         val auto = prefs.strategyMode == "auto"
         // A kind of network never tuned for (e.g. first time on mobile data): tune once right away.
@@ -46,7 +49,8 @@ object Care {
         Health.busy("Проверяю, открываются ли сайты…")
         val gen = Health.generation
         // The network changed under the check: what was measured belongs to the old one.
-        fun stale() = Controller.engine !== e || Health.generation != gen
+        fun stale() = Controller.engine !== e || Health.generation != gen ||
+            io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService.reloading
         val (ok, total) = StrategyTester.quickCheck(e)
         if (stale()) return
         Health.sites(ok, total)
@@ -86,9 +90,16 @@ object Care {
             if (stale()) return
             if (EngineFiles.chain(prefs) != before) {
                 AppLog.i("care", "найден новый способ обхода: ${EngineFiles.describe(prefs)}")
-                // Restarts the tunnel with the new chain; the check that follows every start
-                // looks at the result.
+                // A new engine with the new chain is started behind the tunnel. What was measured
+                // above belongs to the old one, so wait for the new engine and look again: the
+                // verdict shown to the user must be about what is running now.
+                Health.busy("Применяю новый способ обхода…")
                 Controller.reloadDesync()
+                val until = android.os.SystemClock.elapsedRealtime() + 30_000
+                while (android.os.SystemClock.elapsedRealtime() < until && (Controller.engine === e || !Controller.vpnUp)) {
+                    try { Thread.sleep(250) } catch (ex: InterruptedException) { Thread.currentThread().interrupt(); return }
+                }
+                if (Controller.engine !== e && Controller.vpnUp && again) check(ctx, deep = false, again = false)
                 return
             }
         }

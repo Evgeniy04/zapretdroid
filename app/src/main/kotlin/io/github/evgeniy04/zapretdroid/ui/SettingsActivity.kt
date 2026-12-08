@@ -191,10 +191,14 @@ class SettingsActivity : Activity() {
             }
             if (mode == "custom" && customText.isEmpty()) { toast("Введите параметры byedpi или выберите другой способ"); return@save }
 
-            fun tunnelKey() = listOf(p.dnsServers, p.dohEnabled, p.dohEndpoints, p.dnsPlainFallback, p.ipv6Mode, p.tgEnabled,
+            // What the VPN interface itself is built from ...
+            fun vpnKey() = listOf(p.dnsServers, p.dohEnabled).joinToString("|")
+            // ... and what only the engine behind it reads when it starts.
+            fun engineKey() = listOf(p.dohEndpoints, p.dnsPlainFallback, p.ipv6Mode, p.tgEnabled,
                 p.tgDcRedirects, p.cfProxy, p.cfAllowPlain, p.mtprotoEnabled, p.mtprotoPort, p.scope, p.strategyMode,
                 p.customArgs, p.quicFake, p.discordVoice, p.userHosts, p.userExclude).joinToString("|")
-            val before = tunnelKey()
+            val vpnBefore = vpnKey()
+            val engineBefore = engineKey()
             val hiddenChanged = p.ignoreHiddenVpn != hiddenVpn.isChecked
             p.scope = scopes[(scopeGroup.checkedRadioButtonId - 200).coerceIn(0, scopes.size - 1)].first
             p.strategyMode = mode
@@ -217,8 +221,9 @@ class SettingsActivity : Activity() {
             p.cfAllowPlain = cfPlain.isChecked
             p.mtprotoEnabled = mt.isChecked
             p.mtprotoPort = port
-            // Everything above is read when the tunnel starts; nothing changed - nothing to restart.
-            if (before != tunnelKey()) Controller.reloadConfig()
+            // Nothing changed - nothing to restart. Neither kind of restart lets traffic past the tunnel.
+            if (vpnBefore != vpnKey()) Controller.reloadConfig()
+            else if (engineBefore != engineKey()) Controller.reloadDesync()
             if (hiddenChanged) Controller.evaluate()
             toast("Сохранено")
             finish()

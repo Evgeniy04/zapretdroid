@@ -26,6 +26,8 @@ class ZapretVpnService : VpnService() {
     @Volatile private var tun: ParcelFileDescriptor? = null
     @Volatile private var engine: Engine? = null
     @Volatile private var hevRunning = false
+    /** Whether the interface was established with the in-app encrypted resolver as its DNS. */
+    private var tunDoh = false
     @Volatile private var destroyed = false
     @Volatile private var revoked = false
     /** Bumped on every revoke/stop request, so a setup that is already running can notice and abort. */
@@ -45,12 +47,11 @@ class ZapretVpnService : VpnService() {
             }
             ACTION_RESTART -> {
                 val ep = epoch.get()
-                submit {
-                    if (tun != null && !aborted(ep)) {
-                        teardown()
-                        setup(startId, ep)
-                    }
-                }
+                submit { if (tun != null && !aborted(ep)) renew(startId, ep, rebuild = true) }
+            }
+            ACTION_RELOAD -> {
+                val ep = epoch.get()
+                submit { if (tun != null && !aborted(ep)) renew(startId, ep, rebuild = false) }
             }
             else -> {
                 if (action == SERVICE_INTERFACE) {
@@ -92,11 +93,53 @@ class ZapretVpnService : VpnService() {
         if (destroyed && !revoked) Controller.onVpnStopped()
     }
 
+    /**
+     * Replaces the engine behind a running tunnel (new settings, new strategy, a byedpi that
+     * died). The VPN itself is never taken down for this: while the engine is being replaced the
+     * tun stays open and simply holds the packets, so nothing - DNS queries included - slips
+     * past the tunnel onto the bare network.
+     *
+     * [rebuild] = the VPN parameters themselves changed (apps, DNS): a new interface is
+     * established first, and only then the old one is closed.
+     */
+    private fun renew(startId: Int, myEpoch: Int, rebuild: Boolean) {
+        reloading = true
+        try {
+            if (hevRunning) {
+                runCatching { TProxy.TProxyStopService() }
+                hevRunning = false
+            }
+            engine?.stop()
+            engine = null
+            if (rebuild) { setup(startId, myEpoch); return }
+            if (aborted(myEpoch)) { abortSetup(); return }
+            val pfd = tun ?: return
+            val e = Engine(this)
+            if (!e.start()) {
+                teardown()
+                Controller.onVpnFailed("Не удалось запустить движок обхода")
+                stopSelf(startId)
+                return
+            }
+            engine = e
+            if (aborted(myEpoch)) { abortSetup(); return }
+            // The interface was built for the other kind of DNS (e.g. the encrypted resolver
+            // did not start this time): it has to be built anew.
+            if ((e.doh != null) != tunDoh) { e.stop(); engine = null; setup(startId, myEpoch); return }
+            startTunnel(e, pfd, startId, myEpoch)
+        } finally { reloading = false }
+    }
+
+    /**
+     * Builds engine, interface and native tunnel. If an interface from a previous setup is still
+     * open, it is closed only after the new one exists (Android hands over without a gap).
+     */
     private fun setup(startId: Int, myEpoch: Int) {
         if (aborted(myEpoch)) { abortSetup(); return }
         val prefs = Prefs(this)
         val e = Engine(this)
         if (!e.start()) {
+            teardown() // an interface left from before must not stay up with nothing behind it
             Controller.onVpnFailed("Не удалось запустить движок обхода")
             stopSelf(startId)
             return
@@ -141,9 +184,50 @@ class ZapretVpnService : VpnService() {
             stopSelf(startId)
             return
         }
+        val old = tun
         tun = pfd
+        tunDoh = e.doh != null
         holdsTun = true
+        old?.let { runCatching { it.close() } }
         if (aborted(myEpoch)) { abortSetup(); return }
+        startTunnel(e, pfd, startId, myEpoch)
+    }
+
+    /**
+     * Is the listener on the engine's port our own byedpi? The port has no authentication, so
+     * the tunnel must never be pointed at a listener of another app (which could have taken the
+     * port if byedpi died right after its start). Android answers this only to the active VPN
+     * app, and only for apps the VPN applies to - which is exactly the case to catch.
+     */
+    private fun listenerIsOurs(port: Int): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        return try {
+            java.net.Socket().use { s ->
+                s.connect(java.net.InetSocketAddress("127.0.0.1", port), 1000)
+                val cm = getSystemService(android.net.ConnectivityManager::class.java)!!
+                val uid = try {
+                    cm.getConnectionOwnerUid(
+                        android.system.OsConstants.IPPROTO_TCP,
+                        s.remoteSocketAddress as java.net.InetSocketAddress, // the listener's end of this connection
+                        s.localSocketAddress as java.net.InetSocketAddress,
+                    )
+                } catch (e: Exception) { android.os.Process.INVALID_UID }
+                uid == android.os.Process.INVALID_UID || uid == android.os.Process.myUid()
+            }
+        } catch (e: Exception) {
+            false // nothing accepts there any more
+        }
+    }
+
+    private fun startTunnel(e: Engine, pfd: ParcelFileDescriptor, startId: Int, myEpoch: Int) {
+        val ipv6 = true
+        if (e.byedpi?.isAlive != true || !listenerIsOurs(e.socksPort)) {
+            AppLog.e("vpn", "движок обхода остановился во время запуска")
+            teardown()
+            Controller.onVpnFailed("Движок обхода остановился во время запуска")
+            stopSelf(startId)
+            return
+        }
         val cfg = File(filesDir, "hev.yml")
         cfg.writeText(hevConfig(e.socksPort, ipv6))
         val ok = try { TProxy.TProxyStartService(cfg.absolutePath, pfd.fd) } catch (t: Throwable) {
@@ -158,8 +242,8 @@ class ZapretVpnService : VpnService() {
         }
         hevRunning = true
         if (aborted(myEpoch)) { abortSetup(); return }
+        if (!tunnelUp) AppLog.i("vpn", "туннель поднят")
         tunnelUp = true
-        AppLog.i("vpn", "туннель поднят")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && runCatching { isLockdownEnabled }.getOrDefault(false)) {
             Controller.warning = "В настройках Android включено «Блокировать соединения без VPN» — обход не сможет работать. Отключите эту опцию."
             AppLog.e("vpn", "включена блокировка соединений без VPN — отключите её в настройках VPN")
@@ -241,7 +325,10 @@ class ZapretVpnService : VpnService() {
     companion object {
         const val ACTION_START = "io.github.evgeniy04.zapretdroid.START"
         const val ACTION_STOP = "io.github.evgeniy04.zapretdroid.STOP"
+        /** New VPN interface (apps or DNS changed), established before the old one is closed. */
         const val ACTION_RESTART = "io.github.evgeniy04.zapretdroid.RESTART"
+        /** New engine behind the same VPN interface. */
+        const val ACTION_RELOAD = "io.github.evgeniy04.zapretdroid.RELOAD"
         const val MTU = 8500
         // 198.18.0.0/15 is reserved for benchmarking (RFC 2544) and never used by real LANs,
         // unlike 10.x which may collide with home/corporate networks.
@@ -261,8 +348,12 @@ class ZapretVpnService : VpnService() {
         @Volatile var holdsTun = false
             private set
 
+        /** True while the engine behind the tunnel is being replaced on purpose. */
+        @Volatile var reloading = false
+            private set
+
         /** Watchdog helper: false if the native tunnel thread has died behind our back. */
         fun tunnelHealthy(): Boolean =
-            tunnelUp && runCatching { TProxy.TProxyIsRunning() }.getOrDefault(true)
+            reloading || (tunnelUp && runCatching { TProxy.TProxyIsRunning() }.getOrDefault(true))
     }
 }

@@ -144,7 +144,7 @@ class Engine(private val ctx: Context) {
             if ((v6 != v6Usable || chainChanged) && byedpi != null) {
                 if (chainChanged) AppLog.i("engine", "сеть сменилась: ${EngineFiles.describe(prefs)}")
                 // byedpi takes its settings at start; it is never restarted on the same port.
-                io.github.evgeniy04.zapretdroid.Controller.reloadConfig()
+                io.github.evgeniy04.zapretdroid.Controller.reloadDesync()
             }
         } }, "net-switch").apply { isDaemon = true; start() }
     }

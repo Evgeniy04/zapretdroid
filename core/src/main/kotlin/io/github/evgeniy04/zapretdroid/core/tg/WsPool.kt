@@ -1,7 +1,7 @@
 package io.github.evgeniy04.zapretdroid.core.tg
 
 import io.github.evgeniy04.zapretdroid.core.Log
-import io.github.evgeniy04.zapretdroid.core.net.closeQuietly
+import io.github.evgeniy04.zapretdroid.core.net.Net
 import java.util.ArrayDeque
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -12,6 +12,7 @@ class WsPool(@Volatile var config: TgConfig) {
     private data class Key(val dc: Int, val media: Boolean, val test: Boolean)
 
     private val idle = HashMap<Key, ArrayDeque<RawWebSocket>>()
+    /** Keys a refill is running for (never more than one per key, whatever the generation). */
     private val refilling = HashSet<Key>()
     private val failures = HashMap<Key, Int>()
     private val retryAfter = HashMap<Key, Long>()
@@ -28,10 +29,13 @@ class WsPool(@Volatile var config: TgConfig) {
     private var generation = 0
     private val lastDeadAt = HashMap<Key, Long>()
 
-    private fun nowMs() = System.nanoTime() / 1_000_000
+    private fun nowMs() = Net.now()
 
     /** Monotonic clock for session start times passed to [reportAlive]. */
     fun clock(): Long = nowMs()
+
+    /** Changes whenever the network does; verdicts of sessions from another generation are ignored. */
+    fun generation(): Int = synchronized(lock) { generation }
 
     fun get(dc: Int, media: Boolean, test: Boolean): RawWebSocket? {
         val ip = config.dcRedirects[dc] ?: return null
@@ -66,8 +70,9 @@ class WsPool(@Volatile var config: TgConfig) {
      * WebSocket alone proves nothing, so the route is not used again for a while (longer each
      * time), whatever the background refills say; callers use a fallback meanwhile.
      */
-    fun reportDead(dc: Int, media: Boolean, test: Boolean) {
+    fun reportDead(dc: Int, media: Boolean, test: Boolean, gen: Int): Boolean {
         synchronized(lock) {
+            if (gen != generation) return false
             val key = Key(dc, media, test)
             idle.remove(key)?.forEach { it.close() }
             val n = minOf((deadStrikes[key] ?: 0) + 1, 5)
@@ -75,6 +80,7 @@ class WsPool(@Volatile var config: TgConfig) {
             val now = nowMs()
             lastDeadAt[key] = now
             deadUntil[key] = now + minOf(DEAD_MS shl (n - 1), DEAD_MAX_MS)
+            return true
         }
     }
 
@@ -82,8 +88,9 @@ class WsPool(@Volatile var config: TgConfig) {
      * A session over this route, started at [startedAt] (see [clock]), carried data from Telegram.
      * A session that began before the route was last found dead proves nothing about it now.
      */
-    fun reportAlive(dc: Int, media: Boolean, test: Boolean, startedAt: Long) {
+    fun reportAlive(dc: Int, media: Boolean, test: Boolean, startedAt: Long, gen: Int) {
         synchronized(lock) {
+            if (gen != generation) return
             val key = Key(dc, media, test)
             if (startedAt < (lastDeadAt[key] ?: Long.MIN_VALUE)) return
             deadStrikes.remove(key); deadUntil.remove(key)
@@ -125,22 +132,25 @@ class WsPool(@Volatile var config: TgConfig) {
     }
 
     private fun scheduleRefill(key: Key, ip: String) {
+        // One refill per key at a time. One left over from the previous network gives up at its
+        // next step and starts the refill for the new network itself (see the end of refill()).
         if (stopped || key in refilling) return
         if (nowMs() < (retryAfter[key] ?: Long.MIN_VALUE)) return
+        val gen = generation
         refilling.add(key)
-        try { exec.execute { refill(key, ip) } } catch (e: java.util.concurrent.RejectedExecutionException) {
+        try { exec.execute { refill(key, ip, gen) } } catch (e: java.util.concurrent.RejectedExecutionException) {
             refilling.remove(key) // shutting down
         }
     }
 
-    private fun refill(key: Key, ip: String) {
+    private fun refill(key: Key, ip: String, gen: Int) {
         try {
-            val (need, gen) = synchronized(lock) { (config.poolSize - (idle[key]?.size ?: 0)) to generation }
+            val need = synchronized(lock) { if (gen != generation) 0 else config.poolSize - (idle[key]?.size ?: 0) }
             if (need <= 0) return
             val path = if (key.test) TelegramNet.WS_PATH_TEST else TelegramNet.WS_PATH
             val domains = TelegramNet.wsDomains(key.dc, key.media)
             var ok = 0
-            val futures = (0 until need).map { exec.submit<RawWebSocket?> { connectOne(ip, domains, path, REFILL_BUDGET_MS) } }
+            val futures = (0 until need).map { exec.submit<RawWebSocket?> { connectOne(ip, domains, path, REFILL_BUDGET_MS, gen) } }
             for (f in futures) {
                 val ws = runCatching { f.get() }.getOrNull() ?: continue
                 synchronized(lock) {
@@ -166,23 +176,29 @@ class WsPool(@Volatile var config: TgConfig) {
                 if (c != null) {
                     val alive = TgProbe.carriesData(c.ws, key.dc)
                     c.ws.close()
-                    if (alive) CfProxy.reportAlive(key.dc, c.choice) else CfProxy.reportDead(key.dc, c.choice)
+                    if (alive) CfProxy.reportAlive(key.dc, c.choice, c.epoch) else CfProxy.reportDead(key.dc, c.choice, c.epoch)
                 }
             }
         } catch (e: Throwable) {
             // e.g. the pool was shut down in the middle of a refill; must not escape the thread
         } finally {
-            synchronized(lock) { refilling.remove(key) }
+            synchronized(lock) {
+                refilling.remove(key)
+                // the network changed while this refill was running: now the new one can have its own
+                if (!stopped && gen != generation) config.dcRedirects[key.dc]?.let { scheduleRefill(key, it) }
+            }
         }
     }
 
-    private fun connectOne(ip: String, domains: List<String>, path: String, budgetMs: Long): RawWebSocket? {
-        val deadline = System.nanoTime() / 1_000_000 + budgetMs
+    /** [gen] >= 0: give up as soon as the pool has moved on to another generation. */
+    private fun connectOne(ip: String, domains: List<String>, path: String, budgetMs: Long, gen: Int = -1): RawWebSocket? {
+        val deadline = nowMs() + budgetMs
         for (domain in domains) {
             val modes = if (frontingFirst) listOf(true, false) else listOf(false, true)
             for (fronted in modes) {
-                val left = deadline - System.nanoTime() / 1_000_000
+                val left = deadline - nowMs()
                 if (left < 500) return null
+                if (gen >= 0 && synchronized(lock) { stopped || gen != generation }) return null
                 try {
                     val ws = RawWebSocket.connect(
                         ip, domain, path,
@@ -210,8 +226,7 @@ class WsPool(@Volatile var config: TgConfig) {
         synchronized(lock) {
             idle.values.forEach { q -> q.forEach { it.close() } }
             idle.clear(); failures.clear(); retryAfter.clear(); deadStrikes.clear(); deadUntil.clear(); lastDeadAt.clear()
-            generation++
-            refilling.clear() // refills still running belong to the old generation; let new ones start
+            generation++ // refills still running notice this, give up and start again for the new generation
             frontingFirst = false
         }
     }

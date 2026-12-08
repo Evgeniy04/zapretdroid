@@ -10,6 +10,8 @@ class App : Application() {
         super.onCreate()
         Log.sink = { level, tag, msg -> AppLog.add(level, tag, msg) }
         Log.debug = false
+        // Cool-downs and time-outs must keep counting while the device sleeps.
+        io.github.evgeniy04.zapretdroid.core.net.Net.clock = { android.os.SystemClock.elapsedRealtime() }
         AppLog.debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val nm = getSystemService(NotificationManager::class.java)!!
         nm.createNotificationChannel(

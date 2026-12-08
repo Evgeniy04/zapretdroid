@@ -21,6 +21,7 @@ object ListUpdater {
     fun isDue(prefs: Prefs) = prefs.autoUpdateLists && System.currentTimeMillis() - prefs.lastListUpdate > INTERVAL_MS
 
     /** Blocking. Returns true if host lists changed (byedpi needs a reload). */
+    @Synchronized
     fun update(ctx: Context): Boolean {
         val prefs = Prefs(ctx)
         val files = EngineFiles(ctx)

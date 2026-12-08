@@ -32,6 +32,7 @@ object Controller {
     private const val POLL_MS = 5_000L
     private const val REVOKE_GRACE_MS = 20_000L
     private const val RESUME_DEBOUNCE_MS = 10_000L
+    private const val STABLE_MS = 120_000L
 
     lateinit var app: Context
         private set
@@ -112,14 +113,17 @@ object Controller {
 
     fun foreignVpnNow(): Boolean = foreignVpnKind() != VPN_NONE
 
-    /** Called at boot: other VPN apps start at the same time, give them a moment to show up. */
-    fun holdAfterBoot() = ui {
-        // Only right after a real boot: the boot broadcasts of some vendors can be sent by any
-        // app, and repeating them must not keep the bypass from starting.
-        if (SystemClock.elapsedRealtime() < BOOT_WINDOW_MS && !bootHoldUsed) {
-            bootHoldUsed = true
-            holdUntil = SystemClock.elapsedRealtime() + BOOT_HOLD_MS
-        }
+    /**
+     * Called at boot: other VPN apps start at the same time, give them a moment to show up.
+     * [fromSystem] = the broadcast is one only Android itself can send. It may arrive long after
+     * the device was switched on (it waits for the first unlock), so it always counts. The boot
+     * broadcasts of some vendors can be sent by any app: those count only right after a real boot
+     * and only once, so that repeating them cannot keep the bypass from starting.
+     */
+    fun holdAfterBoot(fromSystem: Boolean) = ui {
+        if (!fromSystem && (SystemClock.elapsedRealtime() >= BOOT_WINDOW_MS || bootHoldUsed)) return@ui
+        bootHoldUsed = true
+        holdUntil = SystemClock.elapsedRealtime() + BOOT_HOLD_MS
     }
     private var bootHoldUsed = false
 
@@ -148,6 +152,7 @@ object Controller {
         main.removeCallbacks(retryRunnable)
         main.removeCallbacks(pollRunnable)
         main.removeCallbacks(startTimeout)
+        main.removeCallbacks(stableRunnable)
         stopVpn()
         setState(State.OFF, reason)
         runCatching { app.stopService(Intent(app, GuardService::class.java)) }
@@ -262,33 +267,42 @@ object Controller {
         }
     }
 
-    /** Full restart of the tunnel (app list, DNS, IPv6, Telegram settings changed). */
-    fun reloadConfig() = ui {
-        if (vpnUp) runCatching {
-            app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_RESTART))
-        }
+    private fun tell(action: String) {
+        runCatching { app.startService(Intent(app, ZapretVpnService::class.java).setAction(action)) }
     }
 
     /**
-     * Re-applies strategy / host lists. byedpi reads them at start and is never restarted on
-     * the same port (see ByedpiProcess), so this is a restart of the whole tunnel as well.
+     * The VPN parameters themselves changed (which apps go through it, DNS): a new VPN interface
+     * is set up. The old one stays until the new one exists, so nothing leaks in between.
      */
-    fun reloadDesync() = reloadConfig()
+    fun reloadConfig() = ui { if (vpnUp) tell(ZapretVpnService.ACTION_RESTART) }
+
+    /**
+     * Re-applies everything else (strategy, host lists, Telegram, encrypted DNS servers). byedpi
+     * reads its settings at start and is never restarted on the same port (see ByedpiProcess),
+     * so a new engine is started behind the VPN interface, which stays up meanwhile.
+     */
+    fun reloadDesync() = ui { if (vpnUp) tell(ZapretVpnService.ACTION_RELOAD) }
 
     private var engineDeaths = 0
     private var engineDeathAt = 0L
+    /** An engine whose byedpi exited before the engine was reported as started. */
+    private var deadEarly: Engine? = null
 
     /** byedpi of engine [e] exited on its own: its port must not be used any more. */
     fun onEngineDead(e: Engine) = ui {
-        if (engine !== e || !vpnUp || !prefs.enabled) return@ui
+        if (engine !== e) {
+            // Perhaps the tunnel with this engine is just coming up: onVpnStarted() will ask.
+            deadEarly = e
+            return@ui
+        }
+        if (!vpnUp || !prefs.enabled) return@ui
         val now = SystemClock.elapsedRealtime()
         if (now - engineDeathAt > 120_000) engineDeaths = 0
         engineDeathAt = now
         if (++engineDeaths <= 2) {
             AppLog.w("ctl", "движок обхода остановился — перезапуск на новом порту")
-            runCatching {
-                app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_RESTART))
-            }
+            tell(ZapretVpnService.ACTION_RELOAD)
         } else {
             // It keeps dying: stop the tunnel instead of leaving it up with nothing behind it.
             engineDeaths = 0
@@ -307,19 +321,29 @@ object Controller {
         main.removeCallbacks(retryRunnable)
         engine = e
         vpnUp = true
-        errorRetries = 0
         clearSince = 0
         if (!prefs.enabled) { stopVpn(); return@ui } // switched off while starting
+        // The count of failed starts is forgotten only when this start proves stable: an engine
+        // that comes up and dies again a moment later must not be retried at full speed forever.
+        main.removeCallbacks(stableRunnable)
+        main.postDelayed(stableRunnable, STABLE_MS)
         setState(State.RUNNING)
         // Also after a restart, when the state itself did not change: there is a new engine.
         notifyChanged()
+        val died = deadEarly === e || e.byedpi?.isAlive == false
+        deadEarly = null
+        if (died) onEngineDead(e)
     }
+
+    private val stableRunnable: Runnable = Runnable { if (vpnUp) { errorRetries = 0; engineDeaths = 0 } }
 
     fun onVpnFailed(msg: String) = ui {
         vpnUp = false
         engine = null
+        deadEarly = null
         AppLog.e("ctl", msg)
         main.removeCallbacks(startTimeout)
+        main.removeCallbacks(stableRunnable)
         if (!prefs.enabled) { setState(State.OFF); return@ui }
         setState(State.ERROR, msg)
         // Keep trying on our own: quickly at first, then every five minutes.
@@ -337,7 +361,9 @@ object Controller {
     fun onVpnStopped() = ui {
         vpnUp = false
         engine = null
+        deadEarly = null
         main.removeCallbacks(startTimeout)
+        main.removeCallbacks(stableRunnable)
         if (state == State.RUNNING || state == State.STARTING) setState(State.OFF)
         // After an error the retry timer decides when to try again.
         if (prefs.enabled && state != State.ERROR) evaluate()
@@ -347,7 +373,9 @@ object Controller {
     fun onRevoked() = ui {
         vpnUp = false
         engine = null
+        deadEarly = null
         main.removeCallbacks(startTimeout)
+        main.removeCallbacks(stableRunnable)
         if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
         revokedAt = SystemClock.elapsedRealtime()
         clearSince = 0
@@ -376,9 +404,7 @@ object Controller {
     fun onTunnelDied() = ui {
         if (!vpnUp || !prefs.enabled) return@ui
         AppLog.w("ctl", "туннель остановился сам — перезапуск")
-        runCatching {
-            app.startService(Intent(app, ZapretVpnService::class.java).setAction(ZapretVpnService.ACTION_RESTART))
-        }
+        tell(ZapretVpnService.ACTION_RESTART)
     }
 
     /** The service that was running the tunnel is gone, but nobody told us (watchdog). */

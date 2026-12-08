@@ -76,70 +76,121 @@ class DohServer(
         return this
     }
 
-    private fun nowMs() = System.nanoTime() / 1_000_000
+    private fun nowMs() = Net.now()
 
+    /**
+     * Answers [query]. Never returns silence for a well-formed query: when no answer can be had,
+     * the client gets SERVFAIL at once instead of waiting for its own timeout and asking again.
+     */
     fun resolve(query: ByteArray): ByteArray? {
         val n = endpoints.size
         val canFallBack = fallbackServers.isNotEmpty()
+        val qKey = questionKey(query)
+        val zone = if (qKey != null) zoneOf(query) else null
+        if (qKey != null && ((slowNames[qKey] ?: Long.MIN_VALUE) > nowMs() || zoneBlocked(zone))) {
+            failed.incrementAndGet()
+            return servfail(query)
+        }
         // A query must be answered before the client's own timeout (about 5 s on Android).
         val deadline = nowMs() + if (canFallBack) BUDGET_MS else BUDGET_NO_FALLBACK_MS
-        var tried = 0
-        // Some endpoint accepted our request: encrypted DNS works, only this answer is missing.
-        var alive = false
+        // Endpoints found unreachable are not tried by real queries at all: when their cool-down
+        // is over, a fixed control question asked in the background decides whether they are
+        // back. Only when nothing else is left (and plain DNS is not allowed) are they tried anyway.
+        val healthy = ArrayList<Int>(n)
+        val resting = ArrayList<Int>(n)
+        val start = preferred
         for (i in 0 until n) {
-            val idx = (preferred + i) % n
-            val now = nowMs()
-            if (tried > 0 && now >= deadline) break
-            var probe = false
-            if (canFallBack && backoff.get(idx) > 0) {
-                // This endpoint was unreachable. Skip it while it cools down; afterwards only one
-                // query at a time checks whether it is back, the others do not wait for that.
-                if (badUntil.get(idx) > now) continue
-                if (!probing.compareAndSet(idx, 0, 1)) continue
-                probe = true
+            val idx = (start + i) % n
+            if (backoff.get(idx) == 0) healthy += idx else {
+                resting += idx
+                if (badUntil.get(idx) <= nowMs()) verifyLater(idx)
             }
+        }
+        val order = if (healthy.isNotEmpty() || canFallBack) healthy else resting
+        var tried = 0
+        // An endpoint took our request and then stayed silent: encrypted DNS is there, only this
+        // answer is missing.
+        var silent = false
+        for (idx in order) {
+            val now = nowMs()
+            if (tried >= MAX_ATTEMPTS || (tried > 0 && deadline - now < MIN_ATTEMPT_MS)) break
             tried++
             val left = (deadline - now).coerceAtLeast(MIN_ATTEMPT_MS)
-            val r = try { doh(endpoints[idx], query, left) } finally { if (probe) probing.set(idx, 0) }
-            if (r.reached) {
-                alive = true
-                if (r.answer != null || r.httpError) {
-                    // An HTTP error also counts: the server is there, it just did not like this query.
-                    backoff.set(idx, 0)
-                    badUntil.set(idx, 0)
-                } else {
-                    // The request went out but no answer came in time. That says nothing about the
-                    // endpoint (some names are simply slow, and any app can ask for such names),
-                    // so it is not penalised here; a fixed control question decides.
-                    verifyLater(idx)
-                }
-            } else penalise(idx)
+            val r = doh(endpoints[idx], query, left)
             if (r.answer != null) {
+                backoff.set(idx, 0); badUntil.set(idx, 0)
                 preferred = idx
+                if (zone != null && slowZones.isNotEmpty()) synchronized(slowZones) { slowZones.remove(zone) }
                 viaDoh.incrementAndGet()
                 lastDohAt = System.currentTimeMillis()
                 return r.answer
             }
-        }
-        // Plain DNS is only for a network where encrypted DNS cannot be reached at all. A query
-        // that merely got no answer is never repeated in clear text: otherwise any app or web
-        // page could make names leak by asking for slow ones.
-        if (alive) { failed.incrementAndGet(); return null }
-        for (s in fallbackServers) {
-            val ans = plain(s, query)
-            if (ans != null) {
-                viaPlain.incrementAndGet()
-                lastPlainAt = System.currentTimeMillis()
-                val t = System.currentTimeMillis()
-                if (t - lastWarn > 600_000) {
-                    lastWarn = t
-                    Log.w(TAG, "DoH недоступен, используется обычный DNS")
-                }
-                return ans
+            when {
+                // The server refused this request (or sent rubbish). Whether that is about the
+                // query or about the server, the control question tells; the next endpoint is
+                // tried, and this does not count as "encrypted DNS works".
+                r.httpError -> verifyLater(idx)
+                // The request went out but no answer came in time. That says nothing about the
+                // endpoint (some names are simply slow, and any app can ask for such names),
+                // so it is not penalised here either.
+                r.reached -> { silent = true; verifyLater(idx) }
+                // Could not connect at all. Only an attempt that had the whole connect time-out
+                // proves anything.
+                left >= CONNECT_TIMEOUT_MS -> penalise(idx)
+                else -> verifyLater(idx)
             }
         }
+        // Plain DNS is only for a network where encrypted DNS cannot be used at all. A query
+        // that merely got no answer is never repeated in clear text: otherwise any app or web
+        // page could make names leak by asking for slow ones.
+        if (!silent) {
+            for (s in fallbackServers) {
+                val ans = plain(s, query)
+                if (ans != null) {
+                    viaPlain.incrementAndGet()
+                    lastPlainAt = System.currentTimeMillis()
+                    val t = System.currentTimeMillis()
+                    if (t - lastWarn > 600_000) {
+                        lastWarn = t
+                        Log.w(TAG, "DoH недоступен, используется обычный DNS")
+                    }
+                    return ans
+                }
+            }
+        } else if (qKey != null) {
+            // The same question again within a few seconds is answered without tying up a worker.
+            if (slowNames.size >= SLOW_NAMES_MAX) slowNames.clear()
+            slowNames[qKey] = nowMs() + SLOW_NAME_MS
+            zoneSlow(zone)
+        }
         failed.incrementAndGet()
-        return null
+        return servfail(query)
+    }
+
+    /** Question (lower-cased name, type, class) -> time until which it is answered with SERVFAIL. */
+    private val slowNames = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    // One app must not be able to take name resolution away from the others by asking for many
+    // different names that never get an answer (each such question holds a worker until it times
+    // out). Such names have to live in a zone whose servers are slow, so after a few of them in
+    // a row the whole zone is answered with SERVFAIL for a short while.
+    private class Zone(var since: Long, var count: Int, var blockedUntil: Long)
+    private val slowZones = HashMap<String, Zone>()
+
+    private fun zoneBlocked(zone: String?): Boolean {
+        if (zone == null) return false
+        synchronized(slowZones) { return (slowZones[zone]?.blockedUntil ?: Long.MIN_VALUE) > nowMs() }
+    }
+
+    private fun zoneSlow(zone: String?) {
+        if (zone == null) return
+        val now = nowMs()
+        synchronized(slowZones) {
+            if (slowZones.size >= SLOW_NAMES_MAX) slowZones.clear()
+            val z = slowZones.getOrPut(zone) { Zone(now, 0, Long.MIN_VALUE) }
+            if (now - z.since > SLOW_ZONE_WINDOW_MS) { z.since = now; z.count = 0 }
+            if (++z.count >= SLOW_ZONE_LIMIT) { z.blockedUntil = now + SLOW_ZONE_BLOCK_MS; z.since = now; z.count = 0 }
+        }
     }
 
     private fun penalise(idx: Int) {
@@ -149,7 +200,8 @@ class DohServer(
 
     /**
      * Asks endpoint [idx] a fixed, always-cached question in the background (one check at a
-     * time per endpoint). Only if that fails too is the endpoint treated as unreachable.
+     * time per endpoint). The answer decides: the endpoint is healthy again, or it is put
+     * (back) on the cool-down list.
      */
     private fun verifyLater(idx: Int) {
         if (!running || !probing.compareAndSet(idx, 0, 1)) return
@@ -157,7 +209,11 @@ class DohServer(
             Thread({
                 try {
                     val q = buildQuery(WARMUP_NAME)
-                    if (q != null && doh(endpoints[idx], q, WARMUP_TIMEOUT_MS).answer == null) penalise(idx)
+                    if (q != null) {
+                        if (doh(endpoints[idx], q, WARMUP_TIMEOUT_MS).answer != null) {
+                            backoff.set(idx, 0); badUntil.set(idx, 0)
+                        } else penalise(idx)
+                    }
                 } catch (_: Throwable) {
                 } finally { probing.set(idx, 0) }
             }, "doh-verify").apply { isDaemon = true; start() }
@@ -171,6 +227,8 @@ class DohServer(
     /** Forgets which endpoints were unreachable (call when the network changes). */
     fun resetCooldown() {
         for (i in 0 until badUntil.length()) { badUntil.set(i, 0); backoff.set(i, 0) }
+        slowNames.clear()
+        synchronized(slowZones) { slowZones.clear() }
     }
 
     /**
@@ -190,7 +248,7 @@ class DohServer(
                     if (r.answer != null) {
                         backoff.set(idx, 0); badUntil.set(idx, 0)
                         if (first.compareAndSet(false, true)) preferred = idx
-                    } else if (!r.httpError) penalise(idx)
+                    } else penalise(idx)
                 } catch (_: Throwable) {
                 } finally {
                     if (left.decrementAndGet() == 0) {
@@ -290,13 +348,20 @@ class DohServer(
 
     companion object {
         private const val TAG = "DoH"
-        private const val WORKERS = 32
+        private const val WORKERS = 48
         private const val CONNECT_TIMEOUT_MS = 1500
         private const val READ_TIMEOUT_MS = 2000
         /** Time a query may spend on DoH when plain DNS is allowed as a fallback (two attempts fit). */
         private const val BUDGET_MS = 4000L
-        private const val BUDGET_NO_FALLBACK_MS = 8000L
+        private const val BUDGET_NO_FALLBACK_MS = 4500L
         private const val MIN_ATTEMPT_MS = 400L
+        /** Endpoints one query may try: bounds how long a single question can hold a worker. */
+        private const val MAX_ATTEMPTS = 2
+        private const val SLOW_NAME_MS = 5_000L
+        private const val SLOW_NAMES_MAX = 512
+        private const val SLOW_ZONE_WINDOW_MS = 10_000L
+        private const val SLOW_ZONE_LIMIT = 6
+        private const val SLOW_ZONE_BLOCK_MS = 15_000L
         /** First cooldown of an unreachable endpoint; doubles with every further failure. */
         private const val COOLDOWN_MS = 5_000L
         private const val COOLDOWN_MAX_MS = 300_000L
@@ -322,6 +387,61 @@ class DohServer(
             }.distinct()
 
         private val rnd = java.security.SecureRandom()
+
+        /** End of the question section of [q], or -1 if it is not one plain, well-formed question. */
+        private fun questionEnd(q: ByteArray): Int {
+            if (q.size < 17 || (q[2].toInt() and 0x80) != 0) return -1
+            if (q[4].toInt() != 0 || q[5].toInt() != 1) return -1
+            var p = 12
+            while (true) {
+                if (p >= q.size) return -1
+                val l = q[p].toInt() and 0xFF
+                if (l == 0) { p++; break }
+                if (l > 63) return -1 // no compression in a question
+                p += 1 + l
+                if (p - 12 > 255) return -1
+            }
+            return if (p + 4 <= q.size) p + 4 else -1
+        }
+
+        /** Identifies the question of [q] (name without regard to case, type, class); null if malformed. */
+        internal fun questionKey(q: ByteArray): String? {
+            val end = questionEnd(q)
+            if (end < 0) return null
+            return String(q, 12, end - 12, Charsets.ISO_8859_1).lowercase()
+        }
+
+        /**
+         * The zone a question most likely belongs to: the last two labels of the name, or three
+         * when the second-level label is a short generic one ("co.uk", "com.tr"). Null for
+         * names of fewer labels than that and for malformed questions.
+         */
+        internal fun zoneOf(q: ByteArray): String? {
+            if (questionEnd(q) < 0) return null
+            val labels = ArrayList<String>()
+            var p = 12
+            while (true) {
+                val l = q[p].toInt() and 0xFF
+                if (l == 0) break
+                labels += String(q, p + 1, l, Charsets.ISO_8859_1).lowercase()
+                p += 1 + l
+            }
+            if (labels.size < 3) return null
+            val take = if (labels[labels.size - 2].length <= 3 && labels.size >= 4) 3 else 2
+            return labels.takeLast(take).joinToString(".")
+        }
+
+        /** "Server failure" reply to [q], so that the client stops waiting; null if [q] is not a query. */
+        internal fun servfail(q: ByteArray): ByteArray? {
+            if (q.size < 12 || (q[2].toInt() and 0x80) != 0) return null
+            val end = questionEnd(q)
+            val out = if (end > 0) q.copyOf(end) else q.copyOf(12)
+            out[2] = (0x80 or (q[2].toInt() and 0x79)).toByte() // response; keep opcode and "recursion desired"
+            out[3] = 0x82.toByte()                               // recursion available, RCODE 2
+            if (end < 0) { out[4] = 0; out[5] = 0 }
+            for (i in 6 until 12) out[i] = 0
+            return out
+        }
 
         /** DNS query for the A records of [host]; null if the name is not a valid host name. */
         fun buildQuery(host: String): ByteArray? {

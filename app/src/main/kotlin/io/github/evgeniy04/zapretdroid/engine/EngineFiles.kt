@@ -27,6 +27,9 @@ class EngineFiles(private val ctx: Context) {
     }
 
     fun prepare(prefs: Prefs) {
+        // temporary files a killed process left behind
+        val old = System.currentTimeMillis() - 600_000
+        dir.listFiles()?.forEach { if (it.name.endsWith(".tmp") && it.lastModified() < old) it.delete() }
         val desync = LinkedHashSet<String>()
         desync += HostLists.parse(listText("list-general.txt"))
         desync += HostLists.parse(listText("list-google.txt"))
@@ -42,26 +45,32 @@ class EngineFiles(private val ctx: Context) {
         copyAsset("bin/stun.bin", stun)
     }
 
-    /** Replaces [f] in one step, so a byedpi that is just starting never reads half a file. */
-    private fun write(f: File, text: String) {
-        if (f.isFile && runCatching { f.readText() }.getOrNull() == text) return
-        val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText(text)
-        if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
+    private fun write(f: File, text: String) = write(f, text.toByteArray())
+
+    /**
+     * Replaces [f] in one step, so a byedpi that is just starting never reads half a file. The
+     * temporary file has a name of its own every time: the engine and the strategy tester may
+     * prepare the files at the same moment.
+     */
+    private fun write(f: File, data: ByteArray) {
+        if (f.isFile && runCatching { f.readBytes() }.getOrNull()?.contentEquals(data) == true) return
+        val tmp = File(f.parentFile, "${f.name}.${tmpNo.incrementAndGet()}.tmp")
+        try {
+            tmp.writeBytes(data)
+            if (!tmp.renameTo(f)) f.writeBytes(data)
+        } finally { tmp.delete() }
     }
 
+    /** Always compared with the bundled copy, so an app update that changes a file takes effect. */
     private fun copyAsset(name: String, to: File) {
-        if (to.isFile && to.length() > 0) return
-        runCatching {
-            val tmp = File(to.parentFile, to.name + ".tmp")
-            ctx.assets.open(name).use { i -> tmp.outputStream().use { i.copyTo(it) } }
-            if (!tmp.renameTo(to)) tmp.delete()
-        }
+        runCatching { write(to, ctx.assets.open(name).use { it.readBytes() }) }
     }
 
     fun hasExclude() = exclude.isFile && exclude.length() > 1
 
     companion object {
+        private val tmpNo = java.util.concurrent.atomic.AtomicInteger()
+
         /**
          * Kind of the network in use ("wifi", "cell" ...). Providers filter differently, so the
          * strategies found by the tester are remembered per kind of network.

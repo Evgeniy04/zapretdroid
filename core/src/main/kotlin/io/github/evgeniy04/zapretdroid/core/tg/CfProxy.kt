@@ -1,6 +1,7 @@
 package io.github.evgeniy04.zapretdroid.core.tg
 
 import io.github.evgeniy04.zapretdroid.core.Log
+import io.github.evgeniy04.zapretdroid.core.net.Net
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -56,7 +57,7 @@ object CfProxy {
     /** One way to reach a fallback domain: over TLS (443) or as a plain WebSocket (80). */
     data class Choice(val domain: String, val tls: Boolean)
 
-    class Conn(val ws: RawWebSocket, val choice: Choice)
+    class Conn(val ws: RawWebSocket, val choice: Choice, val epoch: Int)
 
     @Volatile private var domains: List<String> = DEFAULT_DOMAINS
     /** DC -> the way that last carried data from Telegram. */
@@ -69,16 +70,23 @@ object CfProxy {
     private val scoreTls = java.util.concurrent.atomic.AtomicInteger()
     private val scorePlain = java.util.concurrent.atomic.AtomicInteger()
 
-    private fun nowMs() = System.nanoTime() / 1_000_000
+    /** Bumped whenever the memory below is wiped: verdicts about the previous network are ignored. */
+    private val epoch = java.util.concurrent.atomic.AtomicInteger()
+
+    private fun nowMs() = Net.now()
+
+    fun epoch(): Int = epoch.get()
 
     fun setDomains(list: List<String>) {
         if (list.isEmpty() || list.toSet() == domains.toSet()) return
         domains = list.toList()
+        epoch.incrementAndGet()
         proven.clear(); connected.clear(); cooldown.clear()
     }
 
     /** Forgets what worked and what did not (the network changed). */
     fun reset() {
+        epoch.incrementAndGet()
         proven.clear(); connected.clear(); cooldown.clear(); scoreTls.set(0); scorePlain.set(0)
     }
 
@@ -118,21 +126,30 @@ object CfProxy {
      */
     fun connect(dc: Int, allowPlain: Boolean, plainOnly: Boolean = false, budgetMs: Long = 9_000, record: Boolean = true): Conn? {
         val deadline = nowMs() + budgetMs
+        val ep = epoch.get()
         var attempt = 0
         for (c in candidates(dc, allowPlain, plainOnly)) {
             val now = nowMs()
-            if (record && (cooldown[c] ?: 0L) > now) continue
+            if (record && (cooldown[c] ?: Long.MIN_VALUE) > now) continue
             val left = deadline - now
-            if (left < 800 || attempt >= MAX_ATTEMPTS) break
-            val timeout = minOf(TIMEOUTS_MS[minOf(attempt, TIMEOUTS_MS.size - 1)], left).toInt()
+            if (left < MIN_TRY_MS || attempt >= MAX_ATTEMPTS) break
+            val timeout = minOf(TIMEOUTS_MS[minOf(attempt, TIMEOUTS_MS.size - 1)], left)
             attempt++
             val host = "kws$dc.${c.domain}"
+            // The name is looked up first and on its own: a slow or failed lookup says nothing
+            // about this way of connecting and must not put it on the cool-down list.
+            val ip = try { Net.resolve(host).hostAddress } catch (e: Exception) {
+                Log.d(TAG, "cf name lookup failed (${e.javaClass.simpleName})")
+                continue
+            }
+            val rest = timeout - (nowMs() - now)
+            if (rest < MIN_TRY_MS) continue
             try {
-                val ws = RawWebSocket.connect(host, host, secure = c.tls, timeoutMs = timeout)
-                if (record) connected[dc] = c
-                return Conn(ws, c)
+                val ws = RawWebSocket.connect(ip, host, secure = c.tls, timeoutMs = rest.toInt())
+                if (record && ep == epoch.get()) connected[dc] = c
+                return Conn(ws, c, ep)
             } catch (e: Exception) {
-                if (record) {
+                if (record && ep == epoch.get()) {
                     cooldown[c] = nowMs() + COOLDOWN_MS
                     connected.remove(dc, c)
                     proven.remove(dc, c)
@@ -143,8 +160,15 @@ object CfProxy {
         return null
     }
 
+    /** One fresh connection over exactly [c]; null if it cannot be made. Leaves the memory untouched. */
+    fun open(dc: Int, c: Choice, timeoutMs: Int = 5_000): RawWebSocket? {
+        val host = "kws$dc.${c.domain}"
+        return try { RawWebSocket.connect(host, host, secure = c.tls, timeoutMs = timeoutMs) } catch (e: Exception) { null }
+    }
+
     /** A session over [c] carried data from Telegram: this is the way to use from now on. */
-    fun reportAlive(dc: Int, c: Choice) {
+    fun reportAlive(dc: Int, c: Choice, ep: Int = epoch.get()) {
+        if (ep != epoch.get()) return
         proven[dc] = c
         cooldown.remove(c)
         val score = if (c.tls) scoreTls else scorePlain
@@ -155,7 +179,8 @@ object CfProxy {
      * A session over [c] connected but Telegram never answered through it: avoid it for a while
      * and make the other mode (TLS / port 80) the first to try.
      */
-    fun reportDead(dc: Int, c: Choice) {
+    fun reportDead(dc: Int, c: Choice, ep: Int = epoch.get()) {
+        if (ep != epoch.get()) return
         cooldown[c] = nowMs() + DEAD_COOLDOWN_MS
         proven.remove(dc, c)
         connected.remove(dc, c)
@@ -166,6 +191,7 @@ object CfProxy {
     private const val TAG = "CfProxy"
     private val TIMEOUTS_MS = longArrayOf(3_000, 3_000, 5_000)
     private const val MAX_ATTEMPTS = 4
+    private const val MIN_TRY_MS = 800L
     private const val COOLDOWN_MS = 30_000L
     private const val DEAD_COOLDOWN_MS = 120_000L
     private const val SCORE_LIMIT = 8
