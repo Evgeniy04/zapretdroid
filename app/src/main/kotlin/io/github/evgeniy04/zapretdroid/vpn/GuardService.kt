@@ -40,7 +40,19 @@ class GuardService : Service() {
     private lateinit var cm: ConnectivityManager
     private val vpnNets = ConcurrentHashMap<Network, Boolean>()
     private var registered = false
-    private val listener: () -> Unit = { handler.post { updateNotification() } }
+    private var lastState: State? = null
+    private val listener: () -> Unit = {
+        handler.post {
+            updateNotification()
+            val st = Controller.state
+            if (st == State.RUNNING && lastState != State.RUNNING) {
+                // Check soon after every start: this network may need other strategies.
+                handler.removeCallbacks(healthTick)
+                handler.postDelayed(healthTick, 20_000)
+            }
+            lastState = st
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -178,16 +190,24 @@ class GuardService : Service() {
 
     private fun healthCheck(port: Int) {
         if (port <= 0 || !NetUtil.hasInternet(this)) return
-        val (ok, total) = StrategyTester.quickCheck(port)
-        if (ok * 3 >= total * 2) return // at least 2 of 3 fine
-        AppLog.w("guard", "проверка доступности: $ok/$total — возможно, стратегия перестала работать")
-        if (prefs.strategyMode != "auto") return
         val key = NetUtil.networkKey(this)
-        if (System.currentTimeMillis() - prefs.lastAutoTestAt(key) < 6 * 3600_000L) return
+        val auto = prefs.strategyMode == "auto"
+        // A kind of network we have never tuned for (e.g. first time on mobile data): run the
+        // tester once without waiting for a failed check.
+        val neverTested = auto && prefs.testedChainFor(key).isEmpty() && prefs.lastAutoTestAt(key) == 0L
+        if (!neverTested) {
+            val (ok, total) = StrategyTester.quickCheck(port)
+            if (ok * 3 >= total * 2) return // at least 2 of 3 fine
+            AppLog.w("guard", "проверка доступности: $ok/$total — возможно, стратегия перестала работать")
+            if (!auto) return
+            if (System.currentTimeMillis() - prefs.lastAutoTestAt(key) < 6 * 3600_000L) return
+        } else {
+            AppLog.i("guard", "новый тип сети — подбираю стратегию")
+        }
         prefs.setLastAutoTestAt(key, System.currentTimeMillis())
-        val before = prefs.testedChain
-        val report = StrategyTester.run(this) ?: return
-        if (report.chain.isNotEmpty() && report.chain != before) {
+        val before = EngineFiles.chain(prefs)
+        StrategyTester.run(this) ?: return
+        if (EngineFiles.chain(prefs) != before) {
             AppLog.i("guard", "найдена новая стратегия: ${EngineFiles.describe(prefs)}")
             Controller.engine?.reloadDesync()
         }

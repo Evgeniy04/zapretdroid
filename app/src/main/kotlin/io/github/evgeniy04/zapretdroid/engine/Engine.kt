@@ -53,6 +53,7 @@ class Engine(private val ctx: Context) {
     fun start(): Boolean {
         stop()
         if (!StrategyTester.isRunning) ByedpiProcess.killStale()
+        EngineFiles.netKey = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
         files.prepare(prefs)
         v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
@@ -135,12 +136,21 @@ class Engine(private val ctx: Context) {
         doh?.resetCooldown()
         bridge?.let { it.pool.reset(); it.pool.warmup() }
         val v6 = computeV6()
-        if (v6 != v6Usable) {
+        // Another kind of network (Wi-Fi <-> mobile) may need other strategies.
+        val key = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
+        val oldChain = EngineFiles.chain(prefs)
+        if (key != "none") EngineFiles.netKey = key
+        val chainChanged = EngineFiles.customArgs(prefs) == null && EngineFiles.chain(prefs) != oldChain
+        if (v6 != v6Usable || chainChanged) {
             Thread({ safely("bg") {
                 synchronized(this) {
-                    if (byedpi != null && v6 != v6Usable) { v6Usable = v6; byedpi?.restart() }
+                    if (byedpi != null) {
+                        v6Usable = v6
+                        if (chainChanged) AppLog.i("engine", "сеть сменилась: ${EngineFiles.describe(prefs)}")
+                        byedpi?.restart()
+                    }
                 }
-            } }, "v6-switch").apply { isDaemon = true; start() }
+            } }, "net-switch").apply { isDaemon = true; start() }
         }
     }
 

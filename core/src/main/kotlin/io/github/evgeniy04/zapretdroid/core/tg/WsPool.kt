@@ -40,10 +40,34 @@ class WsPool(@Volatile var config: TgConfig) {
         return null
     }
 
+    /**
+     * True while the direct WebSocket route for this DC is known not to work: the last attempt
+     * failed and none has succeeded since. Callers should go straight to a fallback; the pool
+     * keeps probing the route in the background (with a growing delay) and clears this itself.
+     */
+    fun routeDown(dc: Int, media: Boolean, test: Boolean): Boolean = synchronized(lock) {
+        (failures[Key(dc, media, test)] ?: 0) > 0
+    }
+
     /** Opens a fresh connection synchronously (used when the pool is empty). */
     fun connectNow(dc: Int, media: Boolean, test: Boolean): RawWebSocket? {
         val ip = config.dcRedirects[dc] ?: return null
-        return connectOne(ip, TelegramNet.wsDomains(dc, media), if (test) TelegramNet.WS_PATH_TEST else TelegramNet.WS_PATH)
+        val key = Key(dc, media, test)
+        val ws = connectOne(ip, TelegramNet.wsDomains(dc, media), if (test) TelegramNet.WS_PATH_TEST else TelegramNet.WS_PATH, SYNC_BUDGET_MS)
+        synchronized(lock) { if (ws != null) markOk(key) else markFailed(key) }
+        return ws
+    }
+
+    // call with lock held
+    private fun markOk(key: Key) { failures.remove(key); retryAfter.remove(key) }
+
+    // call with lock held
+    private fun markFailed(key: Key): Long {
+        val f = (failures[key] ?: 0) + 1
+        failures[key] = f
+        val delay = minOf(BACKOFF_MS shl minOf(f - 1, 8), BACKOFF_MAX_MS)
+        retryAfter[key] = System.currentTimeMillis() + delay
+        return delay
     }
 
     private fun scheduleRefill(key: Key, ip: String) {
@@ -62,7 +86,7 @@ class WsPool(@Volatile var config: TgConfig) {
             val path = if (key.test) TelegramNet.WS_PATH_TEST else TelegramNet.WS_PATH
             val domains = TelegramNet.wsDomains(key.dc, key.media)
             var ok = 0
-            val futures = (0 until need).map { exec.submit<RawWebSocket?> { connectOne(ip, domains, path) } }
+            val futures = (0 until need).map { exec.submit<RawWebSocket?> { connectOne(ip, domains, path, REFILL_BUDGET_MS) } }
             for (f in futures) {
                 val ws = runCatching { f.get() }.getOrNull() ?: continue
                 synchronized(lock) {
@@ -70,11 +94,8 @@ class WsPool(@Volatile var config: TgConfig) {
                 }
             }
             synchronized(lock) {
-                if (ok > 0) { failures.remove(key); retryAfter.remove(key) } else {
-                    val f = (failures[key] ?: 0) + 1
-                    failures[key] = f
-                    val delay = minOf(1000L shl minOf(f - 1, 12), 3_600_000L)
-                    retryAfter[key] = System.currentTimeMillis() + delay
+                if (ok > 0) markOk(key) else {
+                    val delay = markFailed(key)
                     Log.i(TAG, "WS refill failed for DC${key.dc}${if (key.media) "m" else ""}, retry in ${delay / 1000}s")
                 }
             }
@@ -85,15 +106,18 @@ class WsPool(@Volatile var config: TgConfig) {
         }
     }
 
-    private fun connectOne(ip: String, domains: List<String>, path: String): RawWebSocket? {
+    private fun connectOne(ip: String, domains: List<String>, path: String, budgetMs: Long): RawWebSocket? {
+        val deadline = System.nanoTime() / 1_000_000 + budgetMs
         for (domain in domains) {
             val modes = if (frontingFirst) listOf(true, false) else listOf(false, true)
             for (fronted in modes) {
+                val left = deadline - System.nanoTime() / 1_000_000
+                if (left < 500) return null
                 try {
                     val ws = RawWebSocket.connect(
                         ip, domain, path,
                         sni = if (fronted) FRONTING_SNI else null,
-                        timeoutMs = if (fronted) 7_000 else 8_000,
+                        timeoutMs = minOf(CONNECT_TIMEOUT_MS, left).toInt(),
                     )
                     frontingFirst = fronted
                     return ws
@@ -129,6 +153,12 @@ class WsPool(@Volatile var config: TgConfig) {
     companion object {
         private const val TAG = "WsPool"
         const val MAX_AGE_MS = 120_000L
+        private const val CONNECT_TIMEOUT_MS = 4_000L
+        /** A client is waiting: do not spend longer than this before trying a fallback route. */
+        private const val SYNC_BUDGET_MS = 6_000L
+        private const val REFILL_BUDGET_MS = 16_000L
+        private const val BACKOFF_MS = 15_000L
+        private const val BACKOFF_MAX_MS = 600_000L
         /** SNI used by tg-ws-proxy for domain fronting. */
         const val FRONTING_SNI = "sprinthost.ru"
     }

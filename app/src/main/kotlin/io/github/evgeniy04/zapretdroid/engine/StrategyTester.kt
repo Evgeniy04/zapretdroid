@@ -26,6 +26,8 @@ object StrategyTester {
         if (!running.compareAndSet(false, true)) return null
         try {
             val prefs = Prefs(ctx)
+            val netKey = io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx)
+            EngineFiles.netKey = netKey
             val files = EngineFiles(ctx)
             files.prepare(prefs)
             val targets = Probe.DEFAULT_TARGETS
@@ -38,7 +40,10 @@ object StrategyTester {
             }
             val sorted = items.sortedWith(compareByDescending<Item> { it.ok }.thenBy { it.ms })
             val chain = sorted.filter { it.ok > 0 && it.ok >= baseline.ok }.take(3).map { it.id }
-            if (chain.isNotEmpty()) prefs.testedChain = chain
+            // Only if the network did not change under the test: the result belongs to that network.
+            if (chain.isNotEmpty() && io.github.evgeniy04.zapretdroid.vpn.NetUtil.networkKey(ctx) == netKey) {
+                prefs.setTestedChainFor(netKey, chain)
+            }
             prefs.lastTestAt = System.currentTimeMillis()
             val best = sorted.firstOrNull()
             prefs.lastTestSummary = buildString {

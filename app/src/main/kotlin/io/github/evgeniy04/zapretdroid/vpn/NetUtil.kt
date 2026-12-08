@@ -32,24 +32,36 @@ object NetUtil {
         return isForeignVpn(caps, false)
     }
 
-    /** Whether the current underlying (non-VPN) network has global IPv6 connectivity. */
+    /**
+     * Whether the network this app's sockets actually use has global IPv6 connectivity.
+     * (The app is excluded from its own VPN, so its default network is the underlying one.
+     * Other networks that merely exist - e.g. mobile data kept alive behind Wi-Fi - do not count.)
+     */
     @Suppress("DEPRECATION")
     fun hasGlobalIpv6(ctx: Context): Boolean {
         val cm = cm(ctx)
-        val nets: List<Network> = listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
-        for (n in nets) {
-            val caps = cm.getNetworkCapabilities(n) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            val lp = cm.getLinkProperties(n) ?: continue
-            val v6 = lp.linkAddresses.any { la ->
+        fun usable(n: Network): Boolean? {
+            val caps = cm.getNetworkCapabilities(n) ?: return null
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
+            val lp = cm.getLinkProperties(n) ?: return null
+            return lp.linkAddresses.any { la ->
                 val a = la.address
                 a is Inet6Address && !a.isLinkLocalAddress && !a.isLoopbackAddress &&
                     (a.address[0].toInt() and 0xFE) != 0xFC
             }
-            if (v6) return true
         }
-        return false
+        cm.activeNetwork?.let { n -> usable(n)?.let { return it } }
+        // The default network is somebody's VPN or unknown: fall back to any real network.
+        return cm.allNetworks.any { usable(it) == true }
+    }
+
+    /** True if Android's "Private DNS" is set to a specific server (strict mode) on the active network. */
+    fun privateDnsStrict(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 28) return false
+        val cm = cm(ctx)
+        val lp = cm.activeNetwork?.let { cm.getLinkProperties(it) } ?: return false
+        return lp.privateDnsServerName != null
     }
 
     // Only tunN: every VpnService-based app gets one. ipsecN is also used by Wi-Fi Calling and

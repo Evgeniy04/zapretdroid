@@ -73,11 +73,11 @@ object CfProxy {
      * user explicitly chose the port-80 variant ([noTls]); there is no automatic downgrade.
      */
     fun connect(dc: Int, noTls: Boolean): RawWebSocket? {
-        val candidates = domainsForDc(dc).take(4)
+        val candidates = domainsForDc(dc).take(3)
         for (base in candidates) {
             val host = "kws$dc.$base"
             try {
-                val ws = RawWebSocket.connect(host, host, secure = !noTls, timeoutMs = 5_000)
+                val ws = RawWebSocket.connect(host, host, secure = !noTls, timeoutMs = 4_000)
                 dcToDomain[dc] = base
                 return ws
             } catch (e: Exception) {

@@ -1,0 +1,289 @@
+package io.github.evgeniy04.zapretdroid.ui
+
+import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.widget.Button
+import android.widget.TextView
+import android.widget.Toast
+import io.github.evgeniy04.zapretdroid.AppLog
+import io.github.evgeniy04.zapretdroid.Controller
+import io.github.evgeniy04.zapretdroid.Prefs
+import io.github.evgeniy04.zapretdroid.core.dpi.Probe
+import io.github.evgeniy04.zapretdroid.core.net.DohServer
+import io.github.evgeniy04.zapretdroid.core.net.Net
+import io.github.evgeniy04.zapretdroid.core.net.closeQuietly
+import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
+import io.github.evgeniy04.zapretdroid.core.tg.RawWebSocket
+import io.github.evgeniy04.zapretdroid.core.tg.TelegramNet
+import io.github.evgeniy04.zapretdroid.core.tg.WsHandshakeException
+import io.github.evgeniy04.zapretdroid.core.tg.WsPool
+import io.github.evgeniy04.zapretdroid.engine.ByedpiProcess
+import io.github.evgeniy04.zapretdroid.engine.EngineFiles
+import io.github.evgeniy04.zapretdroid.safely
+import io.github.evgeniy04.zapretdroid.vpn.NetUtil
+import io.github.evgeniy04.zapretdroid.vpn.TProxy
+import io.github.evgeniy04.zapretdroid.vpn.ZapretVpnService
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Self-check: what works on the current network and what does not. The report is shown on
+ * screen only; it leaves the phone only if the user copies and sends it. It contains no
+ * addresses of the device and no browsing data - only the fixed test targets listed below.
+ */
+class DiagActivity : Activity() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val report = StringBuilder()
+    private val running = AtomicBoolean(false)
+    private lateinit var tv: TextView
+    private lateinit var runBtn: Button
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "Диагностика"
+        val col = Ui.screen(this)
+        col.addView(Ui.text(this,
+            "Проверка занимает около минуты. Запускайте её в той сети, где есть проблема, при включённом обходе. " +
+                "Отчёт никуда не отправляется: его можно скопировать и переслать самостоятельно. " +
+                "В нём нет ваших адресов и истории — только результаты обращения к тестовым адресам.", 12f))
+        runBtn = Ui.button(this, "Запустить проверку") { start() }
+        col.addView(runBtn)
+        col.addView(Ui.button(this, "Скопировать отчёт") {
+            val text = synchronized(report) { report.toString() }
+            getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(ClipData.newPlainText("zapretdroid", text))
+            Toast.makeText(this, "Скопировано", Toast.LENGTH_SHORT).show()
+        })
+        tv = Ui.text(this, "", 12f).apply { typeface = android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
+        col.addView(tv)
+    }
+
+    private fun line(s: String = "") {
+        val text = synchronized(report) { report.append(s).append('\n'); report.toString() }
+        handler.post { tv.text = text }
+    }
+
+    private fun start() {
+        if (!running.compareAndSet(false, true)) return
+        runBtn.isEnabled = false
+        synchronized(report) { report.setLength(0) }
+        val app = applicationContext
+        Thread({
+            safely("diag") { runAll(app) }
+            running.set(false)
+            handler.post { runBtn.isEnabled = true }
+        }, "diag").apply { isDaemon = true; start() }
+    }
+
+    private class Res(val ok: Boolean, val ms: Long, val note: String)
+
+    /** Runs [block]; it returns a short note on success and throws on failure. */
+    private fun timed(block: () -> String): Res {
+        val t = System.nanoTime()
+        return try {
+            val note = block()
+            Res(true, (System.nanoTime() - t) / 1_000_000, note)
+        } catch (e: Throwable) {
+            val what = if (e is WsHandshakeException) "HTTP ${e.status}" else e.javaClass.simpleName
+            Res(false, (System.nanoTime() - t) / 1_000_000, what)
+        }
+    }
+
+    private fun show(name: String, r: Res) {
+        val note = if (r.note.isEmpty()) "" else " — ${r.note}"
+        line("${if (r.ok) "[+]" else "[-]"} $name: ${r.ms} мс$note")
+    }
+
+    private fun check(name: String, block: () -> String) = show(name, timed(block))
+
+    /** TLS handshake + HEAD straight from the app (outside the tunnel, without byedpi). */
+    private fun directHttps(host: String, timeoutMs: Int = 5000): String {
+        var stage = "DNS"
+        var raw: Socket? = null
+        var tls: Socket? = null
+        try {
+            val addr = InetAddress.getByName(host)
+            stage = "TCP"
+            raw = Net.connect(InetSocketAddress(addr, 443), timeoutMs)
+            stage = "TLS"
+            tls = Net.tls(raw, host, 443, verifyHost = true, timeoutMs = timeoutMs)
+            stage = "HTTP"
+            tls.getOutputStream().apply {
+                write("HEAD / HTTP/1.1\r\nHost: $host\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".toByteArray())
+                flush()
+            }
+            val buf = ByteArray(5)
+            var n = 0
+            val i = tls.getInputStream()
+            while (n < 5) { val k = i.read(buf, n, 5 - n); if (k < 0) break; n += k }
+            if (n < 5) throw java.io.EOFException()
+            return ""
+        } catch (e: Exception) {
+            throw RuntimeException("этап $stage: ${e.javaClass.simpleName}").also { it.stackTrace = emptyArray() }
+        } finally {
+            closeQuietly(tls, raw)
+        }
+    }
+
+    private fun checkDirect(name: String, host: String) {
+        val t = System.nanoTime()
+        val r = try { directHttps(host); Res(true, (System.nanoTime() - t) / 1_000_000, "") } catch (e: Throwable) {
+            Res(false, (System.nanoTime() - t) / 1_000_000, e.message ?: e.javaClass.simpleName)
+        }
+        show(name, r)
+    }
+
+    private fun yn(b: Boolean) = if (b) "да" else "нет"
+
+    private fun human(n: Long): String {
+        var v = n.toDouble()
+        for (u in listOf("Б", "КБ", "МБ", "ГБ")) {
+            if (v < 1024) return String.format(java.util.Locale.US, "%.1f %s", v, u)
+            v /= 1024
+        }
+        return String.format(java.util.Locale.US, "%.1f ТБ", v)
+    }
+
+    private fun runAll(ctx: android.content.Context) {
+        val prefs = Prefs(ctx)
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)!!
+
+        // ---- environment ----
+        val ver = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
+        line("ZapretDroid $ver · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}")
+        val active = cm.activeNetwork
+        val caps = active?.let { cm.getNetworkCapabilities(it) }
+        val lp = active?.let { cm.getLinkProperties(it) }
+        val privateDns = when {
+            Build.VERSION.SDK_INT < 28 || lp == null -> "?"
+            lp.privateDnsServerName != null -> "задан сервер"
+            lp.isPrivateDnsActive -> "авто (активен)"
+            else -> "не активен"
+        }
+        line("Сеть: ${NetUtil.networkKey(ctx)}, интернет: ${yn(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true)}, " +
+            "проверена системой: ${yn(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)}, " +
+            "IPv6: ${yn(NetUtil.hasGlobalIpv6(ctx))}, частный DNS: $privateDns")
+        line("Состояние: ${Controller.state}${if (Controller.detail.isNotEmpty()) " (${Controller.detail})" else ""}")
+        if (Controller.warning.isNotEmpty()) line("Предупреждение: ${Controller.warning}")
+        if (!Controller.vpnUp) {
+            val kind = when (Controller.foreignVpnKind()) {
+                Controller.VPN_VISIBLE -> "да, трафик приложения идёт через него"
+                Controller.VPN_HIDDEN -> "да, но этому приложению он не виден"
+                else -> "нет"
+            }
+            line("Другой VPN: $kind")
+        }
+        line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; все сайты: ${yn(prefs.allHosts)}")
+        line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
+            "резерв CF: ${yn(prefs.cfProxy)}; QUIC: ${yn(prefs.quicFake)}")
+        val pm = ctx.getSystemService(PowerManager::class.java)!!
+        val notif = Build.VERSION.SDK_INT < 33 || ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        line("Без ограничений батареи: ${yn(pm.isIgnoringBatteryOptimizations(ctx.packageName))}; уведомления: ${yn(notif)}")
+
+        // ---- engine ----
+        line()
+        line("== Движок ==")
+        val engine = Controller.engine
+        if (engine == null) {
+            line("[-] обход не запущен — включите его и повторите проверку")
+        } else {
+            val by = engine.byedpi
+            line("${if (by?.isAlive == true) "[+]" else "[-]"} byedpi: процесс ${if (by?.isAlive == true) "работает" else "не работает"}, " +
+                "порт ${if (by != null && ByedpiProcess.portBusy(by.port)) "открыт" else "закрыт"}")
+            val stats = runCatching { TProxy.TProxyGetStats() }.getOrNull()
+            line("${if (ZapretVpnService.tunnelHealthy()) "[+]" else "[-]"} туннель: ${if (ZapretVpnService.tunnelHealthy()) "работает" else "не работает"}" +
+                (if (stats != null && stats.size >= 4) ", пакетов ↑ ${stats[0]} ↓ ${stats[2]}, данных ↑ ${human(stats[1])} ↓ ${human(stats[3])}" else ""))
+            engine.doh?.let { line("    DNS-запросов: через DoH ${it.viaDoh.get()}, обычным DNS ${it.viaPlain.get()}, без ответа ${it.failed.get()}") }
+            engine.bridge?.let { b ->
+                line("    Telegram: подключений ${b.connectionsTotal.get()}, WebSocket ${b.connectionsWs.get()}, " +
+                    "резерв ${b.connectionsFallback.get()}, напрямую ${b.connectionsPassthrough.get()}, ↑ ${human(b.bytesUp.get())} ↓ ${human(b.bytesDown.get())}")
+            }
+        }
+
+        // ---- plain connectivity ----
+        line()
+        line("== Интернет без обхода (напрямую из приложения) ==")
+        checkDirect("ya.ru", "ya.ru")
+        checkDirect("www.google.com", "www.google.com")
+        checkDirect("github (списки доменов)", "raw.githubusercontent.com")
+
+        // ---- DNS ----
+        line()
+        line("== DNS ==")
+        check("системный DNS") { InetAddress.getAllByName("example.com").size.toString() + " адр." }
+        check("обычный DNS 8.8.8.8") {
+            val d = DohServer(emptyList(), listOf("8.8.8.8"))
+            try { d.lookup("example.com").also { if (it.isEmpty()) throw java.io.IOException("нет ответа") }.size.toString() + " адр." } finally { d.stop() }
+        }
+        for (ep in DohServer.parseEndpoints(prefs.dohEndpoints).ifEmpty { DohServer.DEFAULT_ENDPOINTS }) {
+            check("DoH ${ep.removePrefix("https://").substringBefore('/')}") {
+                val d = DohServer(listOf(ep), emptyList())
+                try { d.lookup("example.com").also { if (it.isEmpty()) throw java.io.IOException("нет ответа") }.size.toString() + " адр." } finally { d.stop() }
+            }
+        }
+
+        // ---- Telegram ----
+        line()
+        line("== Telegram ==")
+        check("прямое соединение с DC2") {
+            Net.connect(InetSocketAddress(InetAddress.getByName(TelegramNet.DC_DEFAULT_IPS.getValue(2)), 443), 5000).close(); ""
+        }
+        val wsIp = prefs.tgDcRedirects.substringAfter(':', "149.154.167.220").substringBefore(',').trim().ifEmpty { "149.154.167.220" }
+        check("WebSocket (обычный)") {
+            RawWebSocket.connect(wsIp, "kws2.web.telegram.org", timeoutMs = 6000).close(); ""
+        }
+        check("WebSocket (с подменой SNI)") {
+            RawWebSocket.connect(wsIp, "kws2.web.telegram.org", sni = WsPool.FRONTING_SNI, timeoutMs = 6000).close(); ""
+        }
+        check("резерв через Cloudflare") {
+            val ws = CfProxy.connect(2, false) ?: throw java.io.IOException("ни один домен не ответил")
+            ws.close(); ""
+        }
+
+        // ---- blocked services ----
+        line()
+        line("== Сайты без обхода ==")
+        val targets = Probe.DEFAULT_TARGETS
+        val pool = Executors.newFixedThreadPool(targets.size)
+        try {
+            val fs = pool.invokeAll(targets.map { h ->
+                Callable {
+                    val t = System.nanoTime()
+                    try { directHttps(h); Res(true, (System.nanoTime() - t) / 1_000_000, "") } catch (e: Throwable) {
+                        Res(false, (System.nanoTime() - t) / 1_000_000, e.message ?: e.javaClass.simpleName)
+                    }
+                }
+            }, 30, TimeUnit.SECONDS)
+            fs.forEachIndexed { i, f -> show(targets[i], runCatching { f.get() }.getOrElse { Res(false, 0, "нет результата") }) }
+        } finally { pool.shutdownNow() }
+
+        line()
+        line("== Сайты через обход (byedpi) ==")
+        val port = engine?.socksPort ?: 0
+        if (port <= 0) line("[-] обход не запущен")
+        else for (r in Probe.checkAll(port, targets, 7000)) show(r.host, Res(r.ok, r.ms, ""))
+
+        // ---- log ----
+        line()
+        line("== Журнал (последние события) ==")
+        line(AppLog.dump().lines().takeLast(40).joinToString("\n").ifEmpty { "(пусто)" })
+        val by = engine?.byedpi?.lastLines().orEmpty()
+        if (by.isNotEmpty()) { line("-- byedpi --"); line(by.joinToString("\n")) }
+        line()
+        line("Готово.")
+    }
+}

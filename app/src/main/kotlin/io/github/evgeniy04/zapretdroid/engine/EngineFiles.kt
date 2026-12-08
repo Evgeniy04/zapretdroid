@@ -49,13 +49,19 @@ class EngineFiles(private val ctx: Context) {
     fun hasExclude() = exclude.isFile && exclude.length() > 1
 
     companion object {
-        /** TCP strategy chain for the current settings. */
+        /**
+         * Kind of the network in use ("wifi", "cell" ...). Providers filter differently, so the
+         * strategies found by the tester are remembered per kind of network.
+         */
+        @Volatile var netKey: String = "other"
+
+        /** TCP strategy chain for the current settings and network. */
         fun chain(prefs: Prefs): List<Strategy> {
             val mode = prefs.strategyMode
             if (mode != "auto" && mode != "custom") {
                 Strategies.byId(mode)?.let { return listOf(it) }
             }
-            val tested = prefs.testedChain.mapNotNull { Strategies.byId(it) }
+            val tested = prefs.testedChainFor(netKey).mapNotNull { Strategies.byId(it) }
             return tested.ifEmpty { Strategies.defaultChain.mapNotNull { Strategies.byId(it) } }
         }
 

@@ -38,7 +38,9 @@ class DohServer(
     ).apply { allowCoreThreadTimeOut(true) }
     /** Endpoint index -> time until which it is skipped after a failure. */
     private val badUntil = AtomicLongArray(maxOf(endpoints.size, 1))
-    private val fails = java.util.concurrent.atomic.AtomicIntegerArray(maxOf(endpoints.size, 1))
+    /** Consecutive failed attempts per endpoint; 0 = healthy. */
+    private val backoff = java.util.concurrent.atomic.AtomicIntegerArray(maxOf(endpoints.size, 1))
+    private val probing = java.util.concurrent.atomic.AtomicIntegerArray(maxOf(endpoints.size, 1))
     @Volatile private var running = true
     @Volatile private var preferred = 0
     val viaDoh = AtomicLong()
@@ -74,23 +76,38 @@ class DohServer(
         return this
     }
 
+    private fun nowMs() = System.nanoTime() / 1_000_000
+
     fun resolve(query: ByteArray): ByteArray? {
         val n = endpoints.size
-        val now = System.nanoTime() / 1_000_000
-        // Endpoints that could not be reached recently are skipped, so a network that blocks
-        // them costs one round of timeouts per COOLDOWN_MS instead of seconds on every query.
-        var order = (0 until n).map { (preferred + it) % n }.filter { badUntil.get(it) <= now }
-        // Without a plain-DNS fallback there is nothing else to try: probe them anyway.
-        if (order.isEmpty() && fallbackServers.isEmpty()) order = (0 until n).map { (preferred + it) % n }
-        for (idx in order) {
-            val r = doh(endpoints[idx], query)
+        val canFallBack = fallbackServers.isNotEmpty()
+        // A query must be answered before the client's own timeout (about 5 s on Android), so
+        // when plain DNS is allowed as a fallback, DoH gets a limited time budget per query.
+        val deadline = nowMs() + if (canFallBack) BUDGET_MS else BUDGET_NO_FALLBACK_MS
+        var tried = 0
+        for (i in 0 until n) {
+            val idx = (preferred + i) % n
+            val now = nowMs()
+            if (tried > 0 && now >= deadline) break
+            var probe = false
+            if (canFallBack && backoff.get(idx) > 0) {
+                // This endpoint was unreachable. Skip it while it cools down; afterwards only one
+                // query at a time checks whether it is back, the others do not wait for that.
+                if (badUntil.get(idx) > now) continue
+                if (!probing.compareAndSet(idx, 0, 1)) continue
+                probe = true
+            }
+            tried++
+            val left = (deadline - now).coerceAtLeast(MIN_ATTEMPT_MS)
+            val r = try { doh(endpoints[idx], query, left) } finally { if (probe) probing.set(idx, 0) }
             if (r.reached) {
                 // Also for an HTTP error: the server is there, it just did not like this query.
                 // (Otherwise one malformed query from any app would switch everybody to plain DNS.)
-                fails.set(idx, 0)
+                backoff.set(idx, 0)
                 badUntil.set(idx, 0)
-            } else if (fails.incrementAndGet(idx) >= FAILS_BEFORE_COOLDOWN) {
-                badUntil.set(idx, System.nanoTime() / 1_000_000 + COOLDOWN_MS)
+            } else {
+                val k = backoff.incrementAndGet(idx).coerceAtMost(8)
+                badUntil.set(idx, nowMs() + minOf(COOLDOWN_MS shl (k - 1), COOLDOWN_MAX_MS))
             }
             if (r.answer != null) {
                 preferred = idx
@@ -116,7 +133,7 @@ class DohServer(
 
     /** Forgets which endpoints were unreachable (call when the network changes). */
     fun resetCooldown() {
-        for (i in 0 until badUntil.length()) { badUntil.set(i, 0); fails.set(i, 0) }
+        for (i in 0 until badUntil.length()) { badUntil.set(i, 0); backoff.set(i, 0) }
     }
 
     /**
@@ -132,12 +149,12 @@ class DohServer(
     /** [reached]: the server answered over HTTPS at all (whatever the status). */
     private class DohResult(val answer: ByteArray?, val reached: Boolean)
 
-    private fun doh(endpoint: String, query: ByteArray): DohResult {
+    private fun doh(endpoint: String, query: ByteArray, budgetMs: Long): DohResult {
         var reached = false
         return try {
             val c = URL(endpoint).openConnection() as HttpsURLConnection
-            c.connectTimeout = CONNECT_TIMEOUT_MS
-            c.readTimeout = READ_TIMEOUT_MS
+            c.connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), budgetMs).toInt()
+            c.readTimeout = minOf(READ_TIMEOUT_MS.toLong(), budgetMs).toInt()
             c.requestMethod = "POST"
             c.doOutput = true
             c.instanceFollowRedirects = false
@@ -177,7 +194,7 @@ class DohServer(
         val ip = Cidr.parseLiteral(server) ?: return null
         return try {
             DatagramSocket().use { s ->
-                s.soTimeout = 2000
+                s.soTimeout = 2500
                 s.send(DatagramPacket(query, query.size, InetAddress.getByAddress(ip), 53))
                 val buf = ByteArray(4096)
                 val p = DatagramPacket(buf, buf.size)
@@ -198,10 +215,15 @@ class DohServer(
     companion object {
         private const val TAG = "DoH"
         private const val WORKERS = 12
-        private const val CONNECT_TIMEOUT_MS = 2000
-        private const val READ_TIMEOUT_MS = 3000
-        private const val COOLDOWN_MS = 30_000L
-        private const val FAILS_BEFORE_COOLDOWN = 2
+        private const val CONNECT_TIMEOUT_MS = 1500
+        private const val READ_TIMEOUT_MS = 2500
+        /** Time a query may spend on DoH before plain DNS is used (when that is allowed). */
+        private const val BUDGET_MS = 2500L
+        private const val BUDGET_NO_FALLBACK_MS = 8000L
+        private const val MIN_ATTEMPT_MS = 400L
+        /** First cooldown of an unreachable endpoint; doubles with every further failure. */
+        private const val COOLDOWN_MS = 5_000L
+        private const val COOLDOWN_MAX_MS = 300_000L
         /** Inside 198.18.0.0/15 (benchmarking range, never a real LAN or internet address). */
         const val VIRTUAL_DNS = "198.18.0.53"
         val DEFAULT_ENDPOINTS = listOf("https://8.8.8.8/dns-query", "https://8.8.4.4/dns-query", "https://1.1.1.1/dns-query")

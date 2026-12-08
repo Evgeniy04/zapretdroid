@@ -26,6 +26,7 @@ import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.engine.EngineFiles
 import io.github.evgeniy04.zapretdroid.engine.ListUpdater
 import io.github.evgeniy04.zapretdroid.engine.StrategyTester
+import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 import io.github.evgeniy04.zapretdroid.vpn.TProxy
 import java.text.DateFormat
 import java.util.Date
@@ -98,6 +99,7 @@ class MainActivity : Activity() {
         nav.addView(Ui.button(this, "Приложения в туннеле") { startActivity(Intent(this, AppsActivity::class.java)) })
         nav.addView(Ui.button(this, "Обновить списки доменов") { updateLists() })
         nav.addView(Ui.button(this, "Журнал событий") { startActivity(Intent(this, LogActivity::class.java)) })
+        nav.addView(Ui.button(this, "Диагностика") { startActivity(Intent(this, DiagActivity::class.java)) })
         col.addView(nav)
 
         col.addView(Ui.text(this,
@@ -216,9 +218,13 @@ class MainActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
             })
         }
-        recCard.addView(Ui.text(this,
-            "• Рекомендуется «Частный DNS» = dns.google (как советует zapret-discord-youtube): DNS-запросы будут зашифрованы."))
-        recCard.addView(Ui.button(this, "Открыть настройки частного DNS") { openPrivateDns() })
+        if (NetUtil.privateDnsStrict(this)) {
+            any = true
+            recCard.addView(Ui.text(this,
+                "• В Android задан «Частный DNS» с именем сервера. Если ваш оператор блокирует этот сервер, сайты перестают " +
+                    "открываться совсем — в том числе с обходом. Выберите «Автоматически» или «Выкл»: приложение само шифрует DNS."))
+            recCard.addView(Ui.button(this, "Открыть настройки частного DNS") { openPrivateDns() })
+        }
         recCard.addView(Ui.text(this,
             "• «Постоянный VPN» включать не обязательно: приложение само запускается после перезагрузки и само встаёт на паузу при другом VPN. " +
                 "Не включайте «Блокировать подключения без VPN» — иначе при другом VPN пропадёт интернет."))

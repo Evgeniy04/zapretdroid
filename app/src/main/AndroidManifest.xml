@@ -47,6 +47,7 @@
         <activity android:name=".ui.SettingsActivity" android:exported="false" />
         <activity android:name=".ui.AppsActivity" android:exported="false" />
         <activity android:name=".ui.LogActivity" android:exported="false" />
+        <activity android:name=".ui.DiagActivity" android:exported="false" />
 
         <service
             android:name=".vpn.ZapretVpnService"

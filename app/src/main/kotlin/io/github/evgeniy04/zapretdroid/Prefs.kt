@@ -28,6 +28,10 @@ class Prefs(ctx: Context) {
     var testedChain: List<String>
         get() = s("testedChain", "").split(',').filter { it.isNotBlank() }
         set(v) = put { putString("testedChain", v.joinToString(",")) }
+    /** Strategies found by the tester for a kind of network ("wifi", "cell" ...). */
+    fun testedChainFor(netKey: String): List<String> =
+        s("testedChain_$netKey", "").split(',').filter { it.isNotBlank() }
+    fun setTestedChainFor(netKey: String, v: List<String>) = put { putString("testedChain_$netKey", v.joinToString(",")) }
     var lastTestAt: Long get() = p.getLong("lastTestAt", 0); set(v) = put { putLong("lastTestAt", v) }
     var lastTestSummary: String get() = s("lastTestSummary", ""); set(v) = put { putString("lastTestSummary", v) }
     fun lastAutoTestAt(netKey: String) = p.getLong("autoTest_$netKey", 0)

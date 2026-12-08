@@ -176,7 +176,11 @@ class TgBridge(@Volatile var config: TgConfig) {
             return passthrough(client, cin, cout, dstIp, dstPort, rawForPassthrough)
         }
         var ws = pool.get(dc, media, test)
-            ?: if (config.dcRedirects.containsKey(dc)) pool.connectNow(dc, media, test) else null
+        // If the direct WebSocket route has just been failing, do not make the client wait for
+        // another attempt: use the fallback at once (the pool keeps retrying in the background).
+        if (ws == null && config.dcRedirects.containsKey(dc) && !pool.routeDown(dc, media, test)) {
+            ws = pool.connectNow(dc, media, test)
+        }
         var via = "ws"
         if (ws == null && config.cfProxyEnabled && !test) {
             ws = CfProxy.connect(dc, config.cfNoTls)
