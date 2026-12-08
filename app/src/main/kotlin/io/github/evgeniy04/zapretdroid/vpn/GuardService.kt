@@ -78,7 +78,14 @@ class GuardService : Service() {
         override fun run() {
             handler.removeCallbacks(this)
             handler.postDelayed(this, WATCHDOG_INTERVAL)
-            if (!Controller.vpnUp || ZapretVpnService.reloading) { bad = 0; return }
+            if (!Controller.vpnUp) { bad = 0; return }
+            if (ZapretVpnService.reloading) {
+                bad = 0
+                // A replacement that never ends would leave an open tunnel with nothing behind
+                // it and a status that says "working".
+                if (ZapretVpnService.reloadStuck()) Controller.onReloadStuck()
+                return
+            }
             val serviceUp = ZapretVpnService.tunnelUp
             // The tunnel is only as alive as the engine behind it.
             val engineUp = Controller.engine?.byedpi?.isAlive != false

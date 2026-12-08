@@ -55,8 +55,17 @@ class MainActivity : Activity() {
     }
     private val listener: () -> Unit = { handler.post { refresh() } }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // survives a re-creation of the screen while the system consent dialog is on top
+        outState.putBoolean("consentByUser", consentByUser)
+        outState.putBoolean("takeOver", takeOver)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consentByUser = savedInstanceState?.getBoolean("consentByUser") ?: false
+        takeOver = savedInstanceState?.getBoolean("takeOver") ?: false
         prefs = Prefs(this)
         pal = Ui.palette(this)
         val col = Ui.screen(this)

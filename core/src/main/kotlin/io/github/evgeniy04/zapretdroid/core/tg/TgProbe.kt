@@ -27,13 +27,26 @@ object TgProbe {
         return b.array()
     }
 
-    /** Uses [ws] up: the caller closes it afterwards whatever the result. */
-    fun carriesData(ws: RawWebSocket, dc: Int, timeoutMs: Int = 6_000): Boolean = try {
-        val relay = Obfs.generateRelayInit(Obfs.PROTO_INTERMEDIATE, dc)
-        val pkt = packet().also { relay.tgEnc.apply(it) }
-        ws.setReadTimeout(timeoutMs)
-        ws.send(relay.init)
-        ws.send(pkt)
-        ws.recv() != null
-    } catch (e: Exception) { false }
+    private val deadlines = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "tg-probe-deadline").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true; setKeepAliveTime(30, java.util.concurrent.TimeUnit.SECONDS); allowCoreThreadTimeOut(true) }
+
+    /**
+     * Uses [ws] up: the caller closes it afterwards whatever the result. Never takes longer than
+     * [timeoutMs], whatever the other side does (a peer that keeps sending pings would otherwise
+     * keep a plain read time-out from ever firing).
+     */
+    fun carriesData(ws: RawWebSocket, dc: Int, timeoutMs: Int = 6_000): Boolean {
+        val deadline = try {
+            deadlines.schedule({ try { ws.abort() } catch (_: Throwable) {} }, timeoutMs.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: java.util.concurrent.RejectedExecutionException) { null }
+        return try {
+            val relay = Obfs.generateRelayInit(Obfs.PROTO_INTERMEDIATE, dc)
+            val pkt = packet().also { relay.tgEnc.apply(it) }
+            ws.setReadTimeout(timeoutMs)
+            ws.send(relay.init)
+            ws.send(pkt)
+            ws.recv() != null
+        } catch (e: Exception) { false } finally { deadline?.cancel(false) }
+    }
 }

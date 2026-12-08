@@ -264,11 +264,15 @@ class CoreTest {
         assertEquals(DohServer.questionKey(q), DohServer.questionKey(DohServer.buildQuery("slow.example.COM")!!))
         assertTrue(DohServer.questionKey(q) != DohServer.questionKey(DohServer.buildQuery("other.example.com")!!))
         // names are grouped by the zone they live in
-        fun zone(n: String) = DohServer.zoneOf(DohServer.buildQuery(n)!!)
+        fun zone(n: String) = DohServer.zoneOf(DohServer.nameOf(DohServer.buildQuery(n)!!)!!)
         assertEquals("example.com", zone("a1.b.Example.com"))
         assertEquals("example.co.uk", zone("x.example.co.uk"))
-        assertNull(zone("example.com"))
-        assertNull(DohServer.zoneOf(junk))
+        // two registrants under one registry are never one zone
+        assertEquals("shop.co.uk", zone("shop.co.uk"))
+        assertTrue(zone("bbc.co.uk") != zone("shop.co.uk"))
+        assertEquals("example.com", zone("example.com"))
+        assertEquals("ab.com", zone("x.ab.com"))
+        assertNull(DohServer.nameOf(junk))
     }
 
     @Test fun chainPicker() {

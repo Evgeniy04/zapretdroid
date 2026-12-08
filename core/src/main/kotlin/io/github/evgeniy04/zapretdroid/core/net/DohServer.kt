@@ -83,14 +83,21 @@ class DohServer(
      * the client gets SERVFAIL at once instead of waiting for its own timeout and asking again.
      */
     fun resolve(query: ByteArray): ByteArray? {
-        val n = endpoints.size
-        val canFallBack = fallbackServers.isNotEmpty()
         val qKey = questionKey(query)
-        val zone = if (qKey != null) zoneOf(query) else null
-        if (qKey != null && ((slowNames[qKey] ?: Long.MIN_VALUE) > nowMs() || zoneBlocked(zone))) {
+        val name = if (qKey != null) nameOf(query) else null
+        if (qKey == null || name == null) return ask(query, null, null)
+        val zone = zoneOf(name)
+        val started = nowMs()
+        if (!guard.enter(qKey, name, zone, started)) {
             failed.incrementAndGet()
             return servfail(query)
         }
+        try { return ask(query, qKey, name) } finally { guard.leave(zone, started) }
+    }
+
+    private fun ask(query: ByteArray, qKey: String?, name: String?): ByteArray? {
+        val n = endpoints.size
+        val canFallBack = fallbackServers.isNotEmpty()
         // A query must be answered before the client's own timeout (about 5 s on Android).
         val deadline = nowMs() + if (canFallBack) BUDGET_MS else BUDGET_NO_FALLBACK_MS
         // Endpoints found unreachable are not tried by real queries at all: when their cool-down
@@ -108,19 +115,22 @@ class DohServer(
         }
         val order = if (healthy.isNotEmpty() || canFallBack) healthy else resting
         var tried = 0
+        // Endpoints that took the request: each of them may hold this worker for a full read time-out.
+        var reached = 0
         // An endpoint took our request and then stayed silent: encrypted DNS is there, only this
         // answer is missing.
         var silent = false
+        // Not every usable endpoint got its turn (time or attempts ran out).
+        var untried = false
         for (idx in order) {
             val now = nowMs()
-            if (tried >= MAX_ATTEMPTS || (tried > 0 && deadline - now < MIN_ATTEMPT_MS)) break
+            if (reached >= MAX_ATTEMPTS || (tried > 0 && deadline - now < MIN_ATTEMPT_MS)) { untried = true; break }
             tried++
             val left = (deadline - now).coerceAtLeast(MIN_ATTEMPT_MS)
             val r = doh(endpoints[idx], query, left)
             if (r.answer != null) {
                 backoff.set(idx, 0); badUntil.set(idx, 0)
                 preferred = idx
-                if (zone != null && slowZones.isNotEmpty()) synchronized(slowZones) { slowZones.remove(zone) }
                 viaDoh.incrementAndGet()
                 lastDohAt = System.currentTimeMillis()
                 return r.answer
@@ -129,21 +139,23 @@ class DohServer(
                 // The server refused this request (or sent rubbish). Whether that is about the
                 // query or about the server, the control question tells; the next endpoint is
                 // tried, and this does not count as "encrypted DNS works".
-                r.httpError -> verifyLater(idx)
+                r.httpError -> { reached++; verifyLater(idx) }
                 // The request went out but no answer came in time. That says nothing about the
                 // endpoint (some names are simply slow, and any app can ask for such names),
                 // so it is not penalised here either.
-                r.reached -> { silent = true; verifyLater(idx) }
+                r.reached -> { reached++; silent = true; verifyLater(idx) }
                 // Could not connect at all. Only an attempt that had the whole connect time-out
                 // proves anything.
                 left >= CONNECT_TIMEOUT_MS -> penalise(idx)
                 else -> verifyLater(idx)
             }
         }
-        // Plain DNS is only for a network where encrypted DNS cannot be used at all. A query
-        // that merely got no answer is never repeated in clear text: otherwise any app or web
-        // page could make names leak by asking for slow ones.
-        if (!silent) {
+        // Plain DNS is only for a network where encrypted DNS cannot be used at all: every
+        // endpoint that is not known to be unreachable has just been tried, and none of them
+        // took the request. A query that merely got no answer, or that ran out of time before
+        // all endpoints had their turn, is never repeated in clear text - otherwise an app, a
+        // web page or two blocked servers at the head of the list could make names leak.
+        if (!silent && !untried) {
             for (s in fallbackServers) {
                 val ans = plain(s, query)
                 if (ans != null) {
@@ -157,41 +169,74 @@ class DohServer(
                     return ans
                 }
             }
-        } else if (qKey != null) {
-            // The same question again within a few seconds is answered without tying up a worker.
-            if (slowNames.size >= SLOW_NAMES_MAX) slowNames.clear()
-            slowNames[qKey] = nowMs() + SLOW_NAME_MS
-            zoneSlow(zone)
+        } else if (silent && qKey != null && name != null) {
+            guard.slow(qKey, name, zoneOf(name), nowMs())
         }
         failed.incrementAndGet()
         return servfail(query)
     }
 
-    /** Question (lower-cased name, type, class) -> time until which it is answered with SERVFAIL. */
-    private val slowNames = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /**
+     * Keeps one app from taking name resolution away from the others. A question that gets no
+     * answer holds a worker until it times out, so an app could use all workers up by asking for
+     * names that never resolve. Three limits, all short-lived and kept in memory only:
+     *  - the same question again within a few seconds is answered with SERVFAIL at once;
+     *  - so is a name after several unanswered questions about it (whatever the record type),
+     *    and a zone after several different unanswered names in it;
+     *  - a zone that already has several questions waiting for a long time gets no more
+     *    workers until those are done (quick answers never count, however many at once).
+     */
+    private class Guard {
+        private class Count(var since: Long, var count: Int, var blockedUntil: Long, val seen: HashSet<String>? = null)
+        private val questions = HashMap<String, Long>()
+        private val names = HashMap<String, Count>()
+        private val zones = HashMap<String, Count>()
+        /** Zone -> start times of the questions being worked on. */
+        private val inFlight = HashMap<String, ArrayList<Long>>()
 
-    // One app must not be able to take name resolution away from the others by asking for many
-    // different names that never get an answer (each such question holds a worker until it times
-    // out). Such names have to live in a zone whose servers are slow, so after a few of them in
-    // a row the whole zone is answered with SERVFAIL for a short while.
-    private class Zone(var since: Long, var count: Int, var blockedUntil: Long)
-    private val slowZones = HashMap<String, Zone>()
-
-    private fun zoneBlocked(zone: String?): Boolean {
-        if (zone == null) return false
-        synchronized(slowZones) { return (slowZones[zone]?.blockedUntil ?: Long.MIN_VALUE) > nowMs() }
-    }
-
-    private fun zoneSlow(zone: String?) {
-        if (zone == null) return
-        val now = nowMs()
-        synchronized(slowZones) {
-            if (slowZones.size >= SLOW_NAMES_MAX) slowZones.clear()
-            val z = slowZones.getOrPut(zone) { Zone(now, 0, Long.MIN_VALUE) }
-            if (now - z.since > SLOW_ZONE_WINDOW_MS) { z.since = now; z.count = 0 }
-            if (++z.count >= SLOW_ZONE_LIMIT) { z.blockedUntil = now + SLOW_ZONE_BLOCK_MS; z.since = now; z.count = 0 }
+        @Synchronized fun enter(qKey: String, name: String, zone: String, now: Long): Boolean {
+            if ((questions[qKey] ?: Long.MIN_VALUE) > now) return false
+            if ((names[name]?.blockedUntil ?: Long.MIN_VALUE) > now) return false
+            if ((zones[zone]?.blockedUntil ?: Long.MIN_VALUE) > now) return false
+            val f = inFlight.getOrPut(zone) { ArrayList(4) }
+            if (f.count { now - it >= WAITING_MS } >= ZONE_WAITING_MAX) return false
+            f.add(now)
+            return true
         }
+
+        @Synchronized fun leave(zone: String, started: Long) {
+            val f = inFlight[zone] ?: return
+            f.remove(started)
+            if (f.isEmpty()) inFlight.remove(zone)
+        }
+
+        @Synchronized fun slow(qKey: String, name: String, zone: String, now: Long) {
+            purge(now)
+            questions[qKey] = now + SLOW_NAME_MS
+            val nc = names.getOrPut(name) { Count(now, 0, Long.MIN_VALUE) }
+            if (now - nc.since > SLOW_WINDOW_MS) { nc.since = now; nc.count = 0 }
+            if (++nc.count >= SLOW_NAME_LIMIT) { nc.blockedUntil = now + SLOW_BLOCK_MS; nc.since = now; nc.count = 0 }
+            val zc = zones.getOrPut(zone) { Count(now, 0, Long.MIN_VALUE, HashSet()) }
+            if (now - zc.since > SLOW_WINDOW_MS) { zc.since = now; zc.seen!!.clear() }
+            zc.seen!!.add(name) // different names, not different questions about one name
+            if (zc.seen.size >= SLOW_ZONE_LIMIT) { zc.blockedUntil = now + SLOW_BLOCK_MS; zc.since = now; zc.seen.clear() }
+        }
+
+        /** Nothing here outlives its purpose: names are dropped as soon as their time is over. */
+        private fun purge(now: Long) {
+            questions.values.removeAll { it <= now }
+            val dead: (Count) -> Boolean = { it.blockedUntil <= now && now - it.since > SLOW_WINDOW_MS }
+            names.values.removeAll(dead)
+            zones.values.removeAll(dead)
+            if (questions.size > GUARD_MAX) questions.clear()
+            if (names.size > GUARD_MAX) names.clear()
+            if (zones.size > GUARD_MAX) zones.clear()
+        }
+
+        @Synchronized fun clear() { questions.clear(); names.clear(); zones.clear() }
     }
+
+    private val guard = Guard()
 
     private fun penalise(idx: Int) {
         val k = backoff.incrementAndGet(idx).coerceAtMost(8)
@@ -227,8 +272,7 @@ class DohServer(
     /** Forgets which endpoints were unreachable (call when the network changes). */
     fun resetCooldown() {
         for (i in 0 until badUntil.length()) { badUntil.set(i, 0); backoff.set(i, 0) }
-        slowNames.clear()
-        synchronized(slowZones) { slowZones.clear() }
+        guard.clear()
     }
 
     /**
@@ -342,13 +386,14 @@ class DohServer(
 
     fun stop() {
         running = false
+        guard.clear()
         runCatching { socket.close() }
         exec.shutdownNow()
     }
 
     companion object {
         private const val TAG = "DoH"
-        private const val WORKERS = 48
+        private const val WORKERS = 64
         private const val CONNECT_TIMEOUT_MS = 1500
         private const val READ_TIMEOUT_MS = 2000
         /** Time a query may spend on DoH when plain DNS is allowed as a fallback (two attempts fit). */
@@ -358,13 +403,18 @@ class DohServer(
         /** Endpoints one query may try: bounds how long a single question can hold a worker. */
         private const val MAX_ATTEMPTS = 2
         private const val SLOW_NAME_MS = 5_000L
-        private const val SLOW_NAMES_MAX = 512
-        private const val SLOW_ZONE_WINDOW_MS = 10_000L
+        private const val SLOW_WINDOW_MS = 10_000L
+        private const val SLOW_NAME_LIMIT = 3
         private const val SLOW_ZONE_LIMIT = 6
-        private const val SLOW_ZONE_BLOCK_MS = 15_000L
+        private const val SLOW_BLOCK_MS = 15_000L
+        /** A question in flight for this long counts as waiting ... */
+        private const val WAITING_MS = 800L
+        /** ... and a zone may have this many of them at a time. */
+        private const val ZONE_WAITING_MAX = 8
+        private const val GUARD_MAX = 512
         /** First cooldown of an unreachable endpoint; doubles with every further failure. */
         private const val COOLDOWN_MS = 5_000L
-        private const val COOLDOWN_MAX_MS = 300_000L
+        private const val COOLDOWN_MAX_MS = 60_000L
         /** Inside 198.18.0.0/15 (benchmarking range, never a real LAN or internet address). */
         const val VIRTUAL_DNS = "198.18.0.53"
         /** Google, Cloudflare and Quad9, by address. Several providers: operators block them one by one. */
@@ -411,24 +461,34 @@ class DohServer(
             return String(q, 12, end - 12, Charsets.ISO_8859_1).lowercase()
         }
 
-        /**
-         * The zone a question most likely belongs to: the last two labels of the name, or three
-         * when the second-level label is a short generic one ("co.uk", "com.tr"). Null for
-         * names of fewer labels than that and for malformed questions.
-         */
-        internal fun zoneOf(q: ByteArray): String? {
+        /** Lower-cased dotted name of the question in [q]; null if malformed. */
+        internal fun nameOf(q: ByteArray): String? {
             if (questionEnd(q) < 0) return null
-            val labels = ArrayList<String>()
+            val sb = StringBuilder()
             var p = 12
             while (true) {
                 val l = q[p].toInt() and 0xFF
                 if (l == 0) break
-                labels += String(q, p + 1, l, Charsets.ISO_8859_1).lowercase()
+                if (sb.isNotEmpty()) sb.append('.')
+                sb.append(String(q, p + 1, l, Charsets.ISO_8859_1).lowercase())
                 p += 1 + l
             }
-            if (labels.size < 3) return null
-            val take = if (labels[labels.size - 2].length <= 3 && labels.size >= 4) 3 else 2
-            return labels.takeLast(take).joinToString(".")
+            return sb.toString()
+        }
+
+        /** Second-level labels under country domains that are registries themselves ("co.uk", "com.tr"). */
+        private val GENERIC_SLD = setOf("co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "mil", "nom", "ltd", "plc", "me", "sch", "gob")
+
+        /**
+         * The zone a name most likely belongs to: its last two labels, or three under a
+         * country domain's generic second level, so that "shop.co.uk" and "bbc.co.uk" are
+         * never taken for one zone. A shorter name is its own zone.
+         */
+        internal fun zoneOf(name: String): String {
+            val labels = name.split('.')
+            if (labels.size <= 2) return name
+            val generic = labels.last().length == 2 && labels[labels.size - 2] in GENERIC_SLD
+            return labels.takeLast(if (generic) 3 else 2).joinToString(".")
         }
 
         /** "Server failure" reply to [q], so that the client stops waiting; null if [q] is not a query. */

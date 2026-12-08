@@ -288,6 +288,16 @@ object Controller {
     private var engineDeathAt = 0L
     /** An engine whose byedpi exited before the engine was reported as started. */
     private var deadEarly: Engine? = null
+    private var deadHandled: Engine? = null
+
+    /** The watchdog found a replacement of the engine that does not come to an end. */
+    fun onReloadStuck() = ui {
+        if (!vpnUp || state == State.ERROR) return@ui
+        // The service's worker is stuck in native code; nothing queued behind it will run.
+        // At least the status must not go on saying "working".
+        AppLog.e("ctl", "перезапуск движка обхода не завершился")
+        setState(State.ERROR, "Перезапуск обхода не завершился. Закройте приложение (в списке недавних) и откройте снова")
+    }
 
     /** byedpi of engine [e] exited on its own: its port must not be used any more. */
     fun onEngineDead(e: Engine) = ui {
@@ -296,6 +306,9 @@ object Controller {
             deadEarly = e
             return@ui
         }
+        // The same death can be reported twice (noticed at start, then by the process watcher).
+        if (deadHandled === e) return@ui
+        deadHandled = e
         if (!vpnUp || !prefs.enabled) return@ui
         val now = SystemClock.elapsedRealtime()
         if (now - engineDeathAt > 120_000) engineDeaths = 0
@@ -321,6 +334,7 @@ object Controller {
         main.removeCallbacks(retryRunnable)
         engine = e
         vpnUp = true
+        deadHandled = null
         clearSince = 0
         if (!prefs.enabled) { stopVpn(); return@ui } // switched off while starting
         // The count of failed starts is forgotten only when this start proves stable: an engine

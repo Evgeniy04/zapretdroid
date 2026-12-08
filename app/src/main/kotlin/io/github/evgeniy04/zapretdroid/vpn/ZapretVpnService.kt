@@ -204,6 +204,14 @@ class ZapretVpnService : VpnService() {
         return try {
             java.net.Socket().use { s ->
                 s.connect(java.net.InetSocketAddress("127.0.0.1", port), 1000)
+                // Let the listener take the connection first (a SOCKS5 greeting and its answer):
+                // a connection that is still waiting in the accept queue has no owner yet, and
+                // the system would name uid 0 for it.
+                runCatching {
+                    s.soTimeout = 1000
+                    s.getOutputStream().apply { write(byteArrayOf(5, 1, 0)); flush() }
+                    s.getInputStream().read(ByteArray(2))
+                }
                 val cm = getSystemService(android.net.ConnectivityManager::class.java)!!
                 val uid = try {
                     cm.getConnectionOwnerUid(
@@ -212,7 +220,9 @@ class ZapretVpnService : VpnService() {
                         s.localSocketAddress as java.net.InetSocketAddress,
                     )
                 } catch (e: Exception) { android.os.Process.INVALID_UID }
-                uid == android.os.Process.INVALID_UID || uid == android.os.Process.myUid()
+                // Only a clear answer "another app" counts. Anything else (no answer, a system
+                // uid) must not keep our own engine from being used.
+                !(uid >= android.os.Process.FIRST_APPLICATION_UID && uid != android.os.Process.myUid())
             }
         } catch (e: Exception) {
             false // nothing accepts there any more
@@ -350,7 +360,14 @@ class ZapretVpnService : VpnService() {
 
         /** True while the engine behind the tunnel is being replaced on purpose. */
         @Volatile var reloading = false
-            private set
+            private set(v) { field = v; reloadingSince = if (v) android.os.SystemClock.elapsedRealtime() else 0L }
+        @Volatile private var reloadingSince = 0L
+
+        /** A replacement that has been going on for this long is not going to finish. */
+        fun reloadStuck(): Boolean {
+            val since = reloadingSince
+            return since != 0L && android.os.SystemClock.elapsedRealtime() - since > 90_000
+        }
 
         /** Watchdog helper: false if the native tunnel thread has died behind our back. */
         fun tunnelHealthy(): Boolean =

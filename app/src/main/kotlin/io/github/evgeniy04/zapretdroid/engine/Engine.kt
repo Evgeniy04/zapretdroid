@@ -38,7 +38,8 @@ class Engine(private val ctx: Context) {
                     s.localSocketAddress as java.net.InetSocketAddress,
                 )
             } catch (e: Exception) { android.os.Process.INVALID_UID }
-            uid == android.os.Process.INVALID_UID || uid == android.os.Process.myUid()
+            // Only a clear answer "another app" is refused; no answer must not break Telegram.
+            !(uid >= android.os.Process.FIRST_APPLICATION_UID && uid != android.os.Process.myUid())
         }
     }
 
