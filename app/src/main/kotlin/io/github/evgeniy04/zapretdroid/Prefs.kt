@@ -58,6 +58,8 @@ class Prefs(ctx: Context) {
     var batteryNoticeOff: Boolean get() = b("batteryNoticeOff", false); set(v) = put { putBoolean("batteryNoticeOff", v) }
 
     var quicFake: Boolean get() = b("quicFake", true); set(v) = put { putBoolean("quicFake", v) }
+    /** The engine treats a stalled TLS connection as blocked and moves on to the next strategy (byedpi --tls-timeout). */
+    var stallDetect: Boolean get() = b("stallDetect", true); set(v) = put { putBoolean("stallDetect", v) }
     var discordVoice: Boolean get() = b("discordVoice", true); set(v) = put { putBoolean("discordVoice", v) }
     /**
      * Which sites get the bypass: "smart" (the lists at once, any other site as soon as it turns

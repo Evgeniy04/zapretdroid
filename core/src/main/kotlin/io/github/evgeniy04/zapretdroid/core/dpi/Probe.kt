@@ -43,6 +43,10 @@ object Probe {
         val bytes: Long = 0,
         /** Page check: the answer began and was cut off before its end (never set together with [ok]). */
         val cut: Boolean = false,
+        /** With [cut]: it ended in silence (our own read timeout) - not by a reset or an early end from the other side. */
+        val silent: Boolean = false,
+        /** With [cut]: how long the last read had been waiting when the answer ended. */
+        val quietMs: Long = 0,
         /**
          * Page check: [PAGE_BYTES] arrived - the connection is known to carry data. A page check
          * has three outcomes: [deep] (the page loads), [cut], and neither - a short or slow
@@ -71,7 +75,11 @@ object Probe {
         /** Data was still coming when the time ran out. */ SLOW,
         /** Silence, a reset or an early end in the middle of the answer. */ CUT,
     }
-    internal class Drain(val bytes: Long, val end: End, val http: Boolean, val status: Int)
+    /** With CUT - [silent]: the read timed out (nobody ended the connection); [quietMs]: how long the last read waited. */
+    internal class Drain(
+        val bytes: Long, val end: End, val http: Boolean, val status: Int,
+        val silent: Boolean = false, val quietMs: Long = 0,
+    )
 
     /** Follows a chunked body byte by byte; [done] once the last chunk and its trailers have passed. */
     internal class Chunks {
@@ -138,9 +146,12 @@ object Probe {
         var status = 0
         fun http(): Boolean = sawHttp || (head.size() >= 5 && String(head.toByteArray(), 0, 5, Charsets.US_ASCII) == "HTTP/")
         fun complete(): Boolean = bodyAt >= 0 && (noBody || (length >= 0 && total - bodyAt >= length) || (chunked && chunks.done))
-        fun done(end: End) = Drain(total, end, http(), status)
+        var readAt = System.nanoTime()
+        fun done(end: End, silent: Boolean = false) =
+            Drain(total, end, http(), status, silent, if (end == End.CUT) (System.nanoTime() - readAt) / 1_000_000 else 0)
         try {
             while (true) {
+                readAt = System.nanoTime()
                 val k = input.read(buf)
                 if (k < 0) {
                     return done(when {
@@ -192,8 +203,11 @@ object Probe {
                 if (complete()) return done(End.COMPLETE)
                 if (System.nanoTime() > deadlineNs) return done(End.SLOW)
             }
+        } catch (e: java.net.SocketTimeoutException) {
+            // Silence: the answer stopped half-way and nobody ended the connection.
+            return done(End.CUT, silent = true)
         } catch (e: java.io.IOException) {
-            // A read timeout (silence) or a reset: either way the answer stopped half-way.
+            // A reset or a broken end: somebody on the way ended it.
             return done(End.CUT)
         }
     }
@@ -205,7 +219,7 @@ object Probe {
      */
     fun check(
         socksPort: Int, host: String, timeoutMs: Int = 7000, resolve: ((String) -> java.net.InetAddress?)? = null,
-        page: String? = null,
+        page: String? = null, stallMs: Int = STALL_MS,
     ): Result {
         val start = System.nanoTime()
         var raw: Socket? = null
@@ -240,7 +254,7 @@ object Probe {
                 val get = "GET $page HTTP/1.1\r\nHost: $host\r\nUser-Agent: $PAGE_UA\r\nAccept: text/html,*/*\r\n" +
                     "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
                 tls.getOutputStream().apply { write(get.toByteArray()); flush() }
-                val stall = minOf(timeoutMs, STALL_MS)
+                val stall = minOf(timeoutMs, stallMs)
                 tls.soTimeout = stall
                 // Three time limits is what checkTargets allows for everything. The last read may
                 // wait for one stall, so reading stops that much earlier (and a little more).
@@ -248,7 +262,7 @@ object Probe {
                 val ms = (System.nanoTime() - start) / 1_000_000
                 return when {
                     !d.http -> Result(host, false, ms, stage, bytes = d.bytes)
-                    d.end == End.CUT -> Result(host, false, ms, STAGE_DATA, bytes = d.bytes, cut = true)
+                    d.end == End.CUT -> Result(host, false, ms, STAGE_DATA, bytes = d.bytes, cut = true, silent = d.silent, quietMs = d.quietMs)
                     else -> Result(host, true, ms, bytes = d.bytes, deep = d.end == End.ENOUGH)
                 }
             }
@@ -272,16 +286,19 @@ object Probe {
         resolve: ((String) -> java.net.InetAddress?)? = null,
     ): List<Result> = checkTargets(socksPort, hosts.map { Target(it) }, timeoutMs, resolve)
 
-    /** All of [targets] at once; the results come in the same order. */
+    /**
+     * All of [targets] at once; the results come in the same order. [stallMs]: how long silence
+     * in the middle of a page must last to count as "cut off" (never more than [timeoutMs]).
+     */
     fun checkTargets(
         socksPort: Int, targets: List<Target>, timeoutMs: Int = 7000,
-        resolve: ((String) -> java.net.InetAddress?)? = null,
+        resolve: ((String) -> java.net.InetAddress?)? = null, stallMs: Int = STALL_MS,
     ): List<Result> {
         if (targets.isEmpty()) return emptyList()
         val ex = Executors.newFixedThreadPool(targets.size.coerceIn(1, 10))
         try {
             val fs = ex.invokeAll(
-                targets.map { t -> Callable { check(socksPort, t.host, timeoutMs, resolve, t.page) } },
+                targets.map { t -> Callable { check(socksPort, t.host, timeoutMs, resolve, t.page, stallMs) } },
                 timeoutMs * 3L, TimeUnit.MILLISECONDS,
             )
             return fs.mapIndexed { idx, f -> runCatching { f.get() }.getOrElse { Result(targets[idx].host, false, 0, "time") } }

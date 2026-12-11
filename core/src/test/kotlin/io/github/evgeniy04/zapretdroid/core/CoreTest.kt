@@ -4,6 +4,7 @@ import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.dpi.ChainPicker
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
+import io.github.evgeniy04.zapretdroid.core.dpi.PageLook
 import io.github.evgeniy04.zapretdroid.core.dpi.Probe
 import io.github.evgeniy04.zapretdroid.core.dpi.RawTls
 import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
@@ -123,6 +124,22 @@ class CoreTest {
         )
         assertTrue(args.containsAll(listOf("--connect-to", "socks5://127.0.0.1:1443")))
         assertEquals(listOf("a", "b c", "d"), ByedpiConfig.splitArgs("a 'b c'  d"))
+        // the stall watch is off unless asked for, global (before the first group), and pointless without desync
+        assertTrue("--tls-timeout" !in args)
+        val chain = Strategies.defaultChain.map { Strategies.byId(it)!! }
+        val watched = ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, chain, tlsTimeout = ByedpiConfig.TLS_TIMEOUT))
+        val at = watched.indexOf("--tls-timeout")
+        assertTrue(at > 0 && watched[at + 1] == "5:1:65536" && at < watched.indexOf("--auto"))
+        assertTrue("--tls-timeout" !in ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, emptyList(), desync = false, tlsTimeout = ByedpiConfig.TLS_TIMEOUT)))
+        // a check that wants to see byedpi act must outwait it: two periods in the middle of an answer
+        assertTrue(ByedpiConfig.STALL_SEEN_MS >= 2 * ByedpiConfig.TLS_TIMEOUT_SEC * 1000 + 2000)
+        // the watch belongs to the app: a user-entered strategy cannot change it
+        val custom = ByedpiConfig.sanitizeCustomArgs(listOf("--split", "1", "--tls-timeout", "1:1:1"))
+        assertEquals(listOf("--split", "1"), custom.kept)
+        assertEquals(listOf("--tls-timeout", "1:1:1"), custom.rejected)
+        assertEquals(listOf("--tls-timeout"), ByedpiConfig.sanitizeCustomArgs(listOf("--tls-timeout=1:1:1")).rejected)
+        val short = ByedpiConfig.sanitizeCustomArgs(listOf("-W", "1"))
+        assertTrue(short.kept.isEmpty() && "-W" in short.rejected)
     }
 
     @Test fun byedpiArgsLayout() {
@@ -475,6 +492,40 @@ class CoreTest {
         }
     }
 
+    @Test fun pageLooks() {
+        val k = TestSites.YOUTUBE_PAGE
+        // ended from the other side after the silence byedpi waits for: the engine's doing
+        val engine = Probe.Result("h", false, 1, Probe.STAGE_DATA, bytes = 16000, cut = true, quietMs = 10_050)
+        // a reset that came at once: somebody on the way, or the link
+        val reset = engine.copy(quietMs = 40)
+        // our own time limit ran out: nobody ended it
+        val quiet = engine.copy(silent = true, quietMs = 12_000)
+        val loads = Probe.Result("h", true, 1, bytes = 32768, deep = true)
+        val short = Probe.Result("h", true, 1, bytes = 900)
+        val dead = Probe.Result("h", false, 1, "TLS")
+        fun of(first: Probe.Result, second: Probe.Result, patient: Boolean) = PageLook.of(k, first, second, patient)
+        assertTrue(engine.quietMs >= ByedpiConfig.STALL_ACTED_MS && ByedpiConfig.STALL_ACTED_MS < 2 * ByedpiConfig.TLS_TIMEOUT_SEC * 1000)
+        // the engine ended the first connection and the second loads: healed by the engine
+        of(engine, loads, true).let { assertTrue(it.healed && it.result.deep) }
+        // ... but not when the engine could not have acted, or did not
+        of(engine, loads, false).let { assertTrue(!it.healed && it.result.deep) }
+        of(reset, loads, true).let { assertTrue(!it.healed && it.result.deep) }
+        of(quiet, loads, true).let { assertTrue(!it.healed && it.result.deep) }
+        // cut off twice is cut off, whoever watches
+        for (p in listOf(true, false)) for (f in listOf(engine, reset, quiet)) of(f, quiet, p).let { assertTrue(it.result.cut && !it.healed) }
+        // the engine moved the address on and the next strategy does not open the site: cut off, with the first look's bytes
+        of(engine, dead, true).let { assertTrue(it.result.cut && it.result.bytes == 16000L && !it.healed) }
+        of(engine, dead.copy(stage = "HTTP"), true).let { assertTrue(it.result.cut) }
+        // ... but a second look that never reached the site is the link, not the site
+        for (stage in listOf("DNS", "proxy", "time")) of(engine, dead.copy(stage = stage), true).let { assertTrue(!it.result.cut && !it.result.deep) }
+        // an engine that changed nothing and a second look without an answer: not measured
+        of(engine, dead, false).let { assertTrue(!it.result.cut && !it.result.deep) }
+        of(reset, dead, true).let { assertTrue(!it.result.cut && !it.result.deep) }
+        of(quiet, dead, true).let { assertTrue(!it.result.cut && !it.result.deep) }
+        // a short answer says nothing either way
+        for (p in listOf(true, false)) of(engine, short, p).let { assertTrue(!it.result.cut && !it.result.deep && !it.healed) }
+    }
+
     @Test fun pageDrain() {
         val far = System.nanoTime() + 60_000_000_000L
         fun head(extra: String, status: String = "200 OK") = "HTTP/1.1 $status\r\nServer: x\r\n$extra\r\n".toByteArray()
@@ -488,10 +539,10 @@ class CoreTest {
         }
         // the 16 KB curtain: headers and some kilobytes, then silence
         run(listOf(head("Content-Length: 500000\r\n"), body(8000), body(6000)), "stall").let {
-            assertEquals(Probe.End.CUT, it.end); assertTrue(it.http); assertTrue(it.bytes > 14000)
+            assertEquals(Probe.End.CUT, it.end); assertTrue(it.http); assertTrue(it.bytes > 14000); assertTrue(it.silent)
         }
-        // the same with a reset, and with an early end of a body of known length
-        assertEquals(Probe.End.CUT, run(listOf(head("Content-Length: 500000\r\n"), body(9000)), "reset").end)
+        // the same with a reset (somebody ended it: not "silent"), and with an early end of a body of known length
+        run(listOf(head("Content-Length: 500000\r\n"), body(9000)), "reset").let { assertEquals(Probe.End.CUT, it.end); assertTrue(!it.silent) }
         assertEquals(Probe.End.CUT, run(listOf(head("Content-Length: 500000\r\n"), body(9000)), "end").end)
         // a chunked body that never got its last chunk
         assertEquals(Probe.End.CUT, run(listOf(head("Transfer-Encoding: chunked\r\n"), "1f40\r\n".toByteArray(), body(8000)), "end").end)

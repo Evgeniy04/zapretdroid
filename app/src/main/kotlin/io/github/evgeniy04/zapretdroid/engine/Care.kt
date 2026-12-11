@@ -39,6 +39,8 @@ object Care {
     private val pagesByNet = java.util.concurrent.ConcurrentHashMap<String, Pages>()
     /** When each site group's page was last seen cut off (elapsed realtime). */
     private val cutSeenAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Networks (keys as in [pagesByNet]) where a page loaded only after the engine changed the strategy. */
+    private val reorderWanted: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** How long "cut off" is believed without being seen again (a page may stop being measurable). */
     private const val CUT_KEPT_MS = 24 * 3600_000L
     /** A fresh engine as a cure is tried not more often than this. */
@@ -117,6 +119,10 @@ object Care {
         // would say nothing about the page. The result of the names is shown together with
         // the one of the pages, so that the status does not go green first and amber after.
         val pageKinds = Components.pages(prefs)
+        // A page that loaded only after the engine changed the strategy for its address: the
+        // strategies of the chain are worth putting in another order. Remembered for the
+        // network until a search has run: the engine now knows the address, and later looks
+        // will say "loads" while every new address still costs one stalled connection.
         if (pageKinds.isEmpty()) {
             if (Health.cut.isNotEmpty() || Health.pagesMeasured) Health.pages(emptyList(), measured = false)
         } else if (ok * 3 >= total * 2) {
@@ -132,7 +138,9 @@ object Care {
                 Health.pages(carry.cut, measured = true, at = carry.at)
             } else {
                 Health.busy("Проверяю, загружаются ли страницы целиком…")
-                val res = try { StrategyTester.pageCheck(e, pageKinds) } catch (ex: Exception) { emptyList() }
+                // Does the engine itself notice a stalled answer and have another strategy to turn to?
+                val patient = prefs.stallDetect && prefs.strategyMode != "custom" && EngineFiles.chain(prefs).size >= 2
+                val res = try { StrategyTester.pageCheck(e, pageKinds, patient) } catch (ex: Exception) { emptyList() }
                 if (stale()) return
                 // A page that loaded or was cut off changes what is known about its group; a
                 // short answer, a slow one or none at all leaves it as it was.
@@ -140,21 +148,24 @@ object Care {
                 // A fresh engine starts from what the previous one found a moment ago.
                 val before = if (Health.pagesAt == 0L && carry != null) carry.cut.onEach { cutSeenAt.putIfAbsent(it, carry.at) } else Health.cut
                 val cut = pageKinds.map { Components.pageTitle(it) }.filter { title ->
-                    val r = res.firstOrNull { Components.pageTitle(it.first) == title }?.second
+                    val r = res.firstOrNull { Components.pageTitle(it.kind) == title }?.result
                     when {
                         r != null && r.cut -> { cutSeenAt[title] = nowRt; true }
                         r != null && r.deep -> false
                         else -> title in before && nowRt - (cutSeenAt[title] ?: 0L) < CUT_KEPT_MS
                     }
                 }
-                val measured = res.any { it.second.deep || it.second.cut }
+                val measured = res.any { it.result.deep || it.result.cut }
+                if (res.any { it.healed }) reorderWanted.add(key)
                 if (measured) pagesByNet[key] = Pages(nowRt, sig, cut)
                 if (cut.isNotEmpty() && cut != before) AppLog.w("care", "страницы начинают загружаться и обрываются: ${cut.joinToString(", ")}")
                 // (Also when nothing was measured: the time is noted, the next look is in a few hours.)
                 Health.pages(cut, measured = measured || Health.pagesMeasured)
-                AppLog.i("care", "страницы целиком: " + if (res.isEmpty()) "проверка прервана" else res.joinToString(", ") { (k, r) ->
-                    k.id + " " + when {
+                AppLog.i("care", "страницы целиком: " + if (res.isEmpty()) "проверка прервана" else res.joinToString(", ") { look ->
+                    val r = look.result
+                    look.kind.id + " " + when {
                         r.cut -> "обрыв после ${r.bytes / 1024} КБ"
+                        look.healed -> "загружается со второй попытки (движок сменил способ для адреса)"
                         r.deep -> "загружается"
                         r.ok -> "ответ короткий или медленный (${r.bytes} байт), судить не по чему"
                         else -> "не открылась (этап ${r.stage.ifEmpty { "?" }})"
@@ -237,8 +248,11 @@ object Care {
         val every = if (namesFine) RETEST_PAGES_EVERY_MS else RETEST_EVERY_MS
         val due = deep || neverTested || System.currentTimeMillis() - prefs.lastAutoTestAt(key) >= every
         // (When the user asks, the search also runs for "other sites" alone.)
-        if (auto && due && (!fine || deep) && Components.kinds(prefs).isNotEmpty()) {
-            if (neverTested && !deep) AppLog.i("care", if (namesFine) "страницы обрываются — ищу способ обхода, с которым они загружаются"
+        val reorder = key in reorderWanted
+        if (auto && due && (!fine || deep || reorder) && Components.kinds(prefs).isNotEmpty()) {
+            reorderWanted.remove(key)
+            if (reorder && fine && !deep) AppLog.i("care", "страница загрузилась только после смены способа — проверяю, какой способ поставить первым")
+            else if (neverTested && !deep) AppLog.i("care", if (namesFine) "страницы обрываются — ищу способ обхода, с которым они загружаются"
                 else "сайты не открываются — подбираю способ обхода для этой сети")
             val lastTest = prefs.lastAutoTestAt(key)
             prefs.setLastAutoTestAt(key, System.currentTimeMillis())
@@ -247,7 +261,10 @@ object Care {
             val rep = StrategyTester.run(ctx) { Health.busy(it) }
             // A search that could not measure anything (no addresses of the test sites yet, the
             // temporary byedpi did not start) is not a search: the next check may try again.
-            if (rep == null || rep.baseline.tried.isEmpty()) prefs.setLastAutoTestAt(key, lastTest)
+            if (rep == null || rep.baseline.tried.isEmpty()) {
+                prefs.setLastAutoTestAt(key, lastTest)
+                if (reorder) reorderWanted.add(key)
+            }
             if (stale()) return
             if (EngineFiles.chain(prefs) != before) {
                 AppLog.i("care", "найден новый способ обхода: ${EngineFiles.describe(prefs)}")

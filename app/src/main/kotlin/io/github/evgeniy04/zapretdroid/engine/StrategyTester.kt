@@ -7,6 +7,7 @@ import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.dpi.ChainPicker
+import io.github.evgeniy04.zapretdroid.core.dpi.PageLook
 import io.github.evgeniy04.zapretdroid.core.dpi.Probe
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
@@ -519,22 +520,30 @@ object StrategyTester {
      * Does a whole page load through the running engine (see [TestSites.PAGES])? One result per
      * kind. A page that was cut off is asked for once more after [PAGE_PAUSE_MS]: only twice in a
      * row counts, a mobile link has bad seconds of its own. Empty if interrupted.
+     *
+     * [patient]: the engine itself watches for stalled answers (byedpi --tls-timeout) and has
+     * another strategy to turn to. It then drops a stalled connection and takes the next strategy
+     * for that address, so the first request ends as "cut off" and the second one, a little
+     * later, shows what the engine made of it - which is what an app on the phone gets after its
+     * own first retry. The check waits longer than the engine does, to see it act.
      */
-    fun pageCheck(e: Engine, pages: List<TestSites.Kind>): List<Pair<TestSites.Kind, Probe.Result>> {
+    fun pageCheck(e: Engine, pages: List<TestSites.Kind>, patient: Boolean): List<PageLook> {
         val port = e.socksPort
         if (port <= 0 || pages.isEmpty()) return emptyList()
         val doh = e.doh
         val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
         val picks = TestSites.pick(pages)
         if (!pacePages()) return emptyList()
-        val first = Probe.checkTargets(port, TestSites.targets(picks), 9000, resolve)
+        val wait = if (patient) ByedpiConfig.STALL_SEEN_MS else 9000
+        val stall = if (patient) ByedpiConfig.STALL_SEEN_MS else Probe.STALL_MS
+        val first = Probe.checkTargets(port, TestSites.targets(picks), wait, resolve, stall)
         val again = picks.filterIndexed { i, _ -> first[i].cut }
-        if (again.isEmpty()) return picks.mapIndexed { i, (k, _) -> k to first[i] }
+        if (again.isEmpty()) return picks.mapIndexed { i, (k, _) -> PageLook(k, first[i], false) }
         if (!pacePages()) return emptyList()
-        val second = Probe.checkTargets(port, TestSites.targets(again), 9000, resolve)
+        val second = Probe.checkTargets(port, TestSites.targets(again), wait, resolve, stall)
         return picks.mapIndexed { i, (k, _) ->
             val j = again.indexOfFirst { it.first === k }
-            k to (if (j >= 0) second[j] else first[i])
+            if (j < 0) PageLook(k, first[i], false) else PageLook.of(k, first[i], second[j], patient)
         }
     }
 }

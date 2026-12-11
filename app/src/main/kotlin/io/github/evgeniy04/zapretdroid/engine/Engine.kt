@@ -126,6 +126,7 @@ class Engine(private val ctx: Context) {
             excludeFile = if (files.hasExclude()) files.exclude.absolutePath else null,
             chain = if (sites) EngineFiles.chain(prefs) else emptyList(),
             desync = sites,
+            tlsTimeout = ByedpiConfig.TLS_TIMEOUT.takeIf { prefs.stallDetect },
             tgSocksPort = tgSocks?.port,
             tgIpsetFile = if (tgSocks != null) files.tgIpset.absolutePath else null,
             // QUIC is what YouTube and other Google services speak; Discord does not use it.

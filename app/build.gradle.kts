@@ -7,8 +7,8 @@ plugins {
 }
 
 val ndkVer = "27.2.12479018"
-val appVersionName = "1.4.0"
-val appVersionCode = 7
+val appVersionName = "1.5.0"
+val appVersionCode = 8
 
 /** ABI -> clang target triple (API level appended later). */
 val byedpiAbis = mapOf(
@@ -42,6 +42,18 @@ val byedpiEdits: Map<String, List<Pair<String, String>>> = mapOf(
         // first (SMTP, IMAP, FTP, SSH) keep the short timeout for their whole lifetime.
         "set_timeout(client->pair->fd, params.timeout)" to
             "client->pair->to_count >= 0 && set_timeout(client->pair->fd, params.timeout)",
+        // --tls-timeout is global: it would watch every TLS connection, also in groups that have
+        // nothing to fall back to (excluded hosts, the default group, Telegram ranges, the last
+        // strategy of a chain), where the only thing a trigger can do is reset the connection
+        // and, for the last strategy, make byedpi forget what it learned about the address.
+        // Watch only where a trigger has somewhere to go: a group directly followed by a group
+        // that takes over on a timeout or a reset.
+        "client->mark = is_tls_chello(buffer, n);" to
+            "client->mark = is_tls_chello(buffer, n) && dp->next && (dp->next->detect & DETECT_TORST);",
+        // When the server's bytes are not TLS records the watch ends, but upstream leaves the
+        // timer armed: it would go on firing for the life of the connection and reset it later.
+        "val->pair->mark = 0;" to
+            "val->pair->mark = 0; if (val->tv_type == TV_TIMEOUT) remove_timer(pool, val);",
     ),
 )
 

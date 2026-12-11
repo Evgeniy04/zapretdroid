@@ -325,7 +325,7 @@ class DiagActivity : Activity() {
             "Telegram в VPN-подключении ${yn(prefs.tgEnabled)}, Telegram через прокси ${yn(prefs.mtprotoEnabled)}")
         line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; охват: ${prefs.scope}")
         line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
-            "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}")
+            "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}; зависшие соединения: ${yn(prefs.stallDetect)}")
         val checkedAgo = if (Health.checkedAt == 0L) "ещё не закончена" else "${(System.currentTimeMillis() - Health.checkedAt) / 1000} с назад"
         line("Самопроверка ($checkedAgo): сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, страницы целиком: ${
             Health.cut.let { c -> if (c.isNotEmpty()) "обрыв у ${c.joinToString(", ")}" else if (Health.pagesAt == 0L) "не проверялись"

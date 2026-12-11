@@ -158,9 +158,11 @@ class SettingsActivity : Activity() {
         dpi.addView(custom)
         val health = Ui.toggle(this, "Следить за работой", "Проверять обход и подбирать другой способ, если он перестал работать", p.healthChecks)
         val quic = Ui.toggle(this, "Обход для QUIC", "Протокол, которым пользуются YouTube и Google (UDP 443)", p.quicFake)
+        val stall = Ui.toggle(this, "Замечать зависшие соединения",
+            "Если сервер молчит или ответ оборвался на первых килобайтах, перейти на запасной способ обхода для этого адреса", p.stallDetect)
         val voice = Ui.toggle(this, "Голосовые каналы Discord", null, p.discordVoice)
         val autoUpd = Ui.toggle(this, "Обновлять списки сайтов", "Раз в неделю, из репозитория zapret-discord-youtube на GitHub", p.autoUpdateLists)
-        listOf(health, quic, voice, autoUpd).forEach { dpi.addView(it.view) }
+        listOf(health, quic, stall, voice, autoUpd).forEach { dpi.addView(it.view) }
         dpi.addView(Ui.hint(this, "Сайты-исключения — обход для них не включается (если сайт не делит адрес с заблокированным):"))
         val userExcl = Ui.edit(this, p.userExclude, "bank.ru", multiline = true)
         dpi.addView(userExcl)
@@ -231,7 +233,7 @@ class SettingsActivity : Activity() {
             // ... and what only the engine behind it reads when it starts.
             fun engineKey() = listOf(p.dohEndpoints, p.dnsPlainFallback, p.ipv6Mode, p.tgEnabled,
                 p.tgDcRedirects, p.cfProxy, p.cfAllowPlain, p.scope, p.strategyMode,
-                p.customArgs, p.quicFake, p.discordVoice, p.userHosts, p.userExclude,
+                p.customArgs, p.quicFake, p.stallDetect, p.discordVoice, p.userHosts, p.userExclude,
                 p.sitesYoutube, p.sitesDiscord, p.sitesOther).joinToString("|")
             val vpnBefore = vpnKey()
             val engineBefore = engineKey()
@@ -240,6 +242,7 @@ class SettingsActivity : Activity() {
             p.strategyMode = mode
             p.customArgs = customText
             p.quicFake = quic.isChecked
+            p.stallDetect = stall.isChecked
             p.discordVoice = voice.isChecked
             p.healthChecks = health.isChecked
             p.userHosts = userHosts.text.toString()

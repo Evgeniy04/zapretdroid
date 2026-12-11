@@ -51,6 +51,13 @@ data class ByedpiOptions(
      * passes traffic through, serves the virtual DNS and hands Telegram to the bridge.
      */
     val desync: Boolean = true,
+    /**
+     * byedpi's --tls-timeout "<seconds>:<count>:<bytes>", or null for none: a TLS connection
+     * whose server stays silent after the greeting, or stops in the middle of a TLS record
+     * within the first <bytes> of its answer, counts as blocked - the next strategy is taken for
+     * that address. See [ByedpiConfig.TLS_TIMEOUT].
+     */
+    val tlsTimeout: String? = null,
 )
 
 const val SCOPE_LIST = "list"
@@ -71,6 +78,9 @@ object ByedpiConfig {
         // server has sent something, so a short radio outage does not kill established connections
         // (together with the build-time edit that keeps byedpi from re-arming it, see UPDATING.md).
         a += listOf("--tcp-timeout", "${o.tcpTimeoutSec}:1")
+        // Blocking that the timeout above cannot see: the greeting is acknowledged but never
+        // answered, or the answer stops half-way (the first kilobytes pass, the rest is dropped).
+        if (o.tlsTimeout != null && o.desync) a += listOf("--tls-timeout", o.tlsTimeout)
 
         var first = true
         fun group(detect: String = "none") {
@@ -139,6 +149,25 @@ object ByedpiConfig {
 
     /** Signs of blocking that make byedpi try the next group: timeout/reset and a broken TLS answer. */
     private const val DETECT = "torst,ssl_err"
+    /**
+     * The stall watch (byedpi --tls-timeout <seconds>:<count>:<bytes>, see UPDATING.md): a TLS
+     * connection whose server is silent for [TLS_TIMEOUT_SEC] after the greeting, or - once it
+     * has spoken - for two such periods in the middle of a TLS record (byedpi counts from -1
+     * after the --tcp-timeout is lifted), counts as blocked. Watched only within the first
+     * [TLS_WATCH_BYTES] the server sends (handshake included), so a long download on a bad link
+     * is never cut for a pause, and (a build-time edit) only in a group directly followed by one
+     * that takes over: the last strategy of a chain is not watched.
+     */
+    const val TLS_TIMEOUT_SEC = 5
+    const val TLS_WATCH_BYTES = 65536
+    const val TLS_TIMEOUT = "$TLS_TIMEOUT_SEC:1:$TLS_WATCH_BYTES"
+    /** How long a check must wait in the middle of an answer to see byedpi act first. */
+    const val STALL_SEEN_MS = (2 * TLS_TIMEOUT_SEC + 2) * 1000
+    /**
+     * A connection that was ended from the other side after at least this much silence was, as
+     * far as a check can tell, ended by byedpi's stall watch - not by a link that dropped.
+     */
+    const val STALL_ACTED_MS = (2 * TLS_TIMEOUT_SEC - 1) * 1000
     /** 28 h for sites from the lists, 1 h for sites found blocked on the fly. */
     const val TTL_LISTED = 100800
     const val TTL_SMART = 3600
@@ -146,12 +175,13 @@ object ByedpiConfig {
     class Sanitized(val kept: List<String>, val rejected: List<String>)
 
     // Desync options a user-entered strategy may contain: long name -> short name.
+    // (--tls-timeout is not among them: it is global and belongs to the app, see TLS_TIMEOUT.)
     private val VALUE_OPTS = mapOf(
         "split" to 's', "disorder" to 'd', "oob" to 'o', "disoob" to 'q', "fake" to 'f',
         "fake-sni" to 'n', "ttl" to 't', "fake-offset" to 'O', "fake-tls-mod" to 'Q',
         "oob-data" to 'e', "mod-http" to 'M', "tlsrec" to 'r', "tlsminor" to 'm',
         "udp-fake" to 'a', "def-ttl" to 'g', "round" to 'R', "auto" to 'A', "auto-mode" to 'L',
-        "tls-timeout" to 'W', "await-int" to 'z', "proto" to 'K', "pf" to 'V', "fake-data" to 'l',
+        "await-int" to 'z', "proto" to 'K', "pf" to 'V', "fake-data" to 'l',
     )
     private val FLAG_OPTS = mapOf("md5sig" to 'S', "drop-sack" to 'Y', "wait-send" to 'Z', "tfo" to 'F')
 
