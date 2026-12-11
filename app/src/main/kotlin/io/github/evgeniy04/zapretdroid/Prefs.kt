@@ -36,6 +36,12 @@ class Prefs(ctx: Context) {
     var lastTestAt: Long get() = p.getLong("lastTestAt", 0); set(v) = put { putLong("lastTestAt", v) }
     var lastTestSummary: String get() = s("lastTestSummary", ""); set(v) = put { putString("lastTestSummary", v) }
     /** What the last automatic search found on a kind of network, strategy by strategy (for the diagnostics report). */
+    /** Where the search for a strategy that gets a whole page through goes on next time (see StrategyTester). */
+    fun pageTryIndexFor(netKey: String): Int = p.getInt("pageTry_$netKey", 0)
+    fun setPageTryIndexFor(netKey: String, v: Int) = put { putInt("pageTry_$netKey", v) }
+    /** The strategy a search found to get a whole page through on this kind of network; "" = none. */
+    fun pageStrategyFor(netKey: String): String = s("pageStrategy_$netKey", "")
+    fun setPageStrategyFor(netKey: String, v: String) = put { putString("pageStrategy_$netKey", v) }
     fun testDetailFor(netKey: String): String = s("testDetail_$netKey", "")
     fun setTestDetailFor(netKey: String, v: String) = put { putString("testDetail_$netKey", v) }
     fun lastAutoTestAt(netKey: String) = p.getLong("autoTest_$netKey", 0)

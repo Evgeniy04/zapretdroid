@@ -213,7 +213,9 @@ class MainActivity : Activity() {
             }
             st == State.RUNNING && !Health.sitesFine -> {
                 title = "Работает не полностью"; color = pal.amber
-                text = if (Health.sitesOk > 0) "Часть заблокированных сайтов в этой сети не открывается"
+                val cut = Health.cut
+                text = if (Health.namesFine && cut.isNotEmpty()) "${cut.joinToString(" и ")}: соединение есть, но загрузка обрывается после первых килобайт"
+                else if (Health.sitesOk > 0) "Часть заблокированных сайтов в этой сети не открывается"
                 else "В этой сети заблокированные сайты пока не открываются"
             }
             st == State.RUNNING -> {
@@ -280,6 +282,8 @@ class MainActivity : Activity() {
             // Nothing to measure on (only "other sites" is on): the bypass is on, that is all that is known.
             Health.sitesUnmeasured -> Row(pal.green, name, "Обход включён: $on")
             Health.sitesFine -> Row(pal.green, name, "Открываются: $on")
+            // (Before "searching": with pages cut off a search runs once a day, a check far more often.)
+            Health.namesFine -> Row(pal.amber, name, Health.cut.joinToString(", ").ifEmpty { on } + ": загрузка обрывается после первых килобайт")
             Care.isRunning -> Row(pal.amber, name, "Подбираю способ обхода для этой сети…")
             Health.sitesOk > 0 -> Row(pal.amber, name, "Открываются не все — нажмите «Проверить и починить»")
             else -> Row(pal.red, name, "Не открываются — нажмите «Проверить и починить»")
@@ -559,6 +563,12 @@ class MainActivity : Activity() {
                 lines += when {
                     Health.sitesUnmeasured -> "Сайты: обход включён. Из групп сайтов включены только «остальные», а у них нет проверочного адреса — откройте нужный сайт и посмотрите сами."
                     Health.sitesFine -> "Сайты: всё в порядке."
+                    Health.namesFine -> "Сайты: соединение устанавливается, но загрузка страницы обрывается после первых килобайт" +
+                        Health.cut.joinToString(" и ").let { if (it.isEmpty()) "" else " ($it)" } + ". " +
+                        "Так операторы ограничивают зарубежные хостинги. " +
+                        (if (prefs.strategyMode == "auto") "Приложение раз в сутки само ищет способ обхода, с которым страница проходит; пока такого нет, "
+                        else "Включите в настройках автоматический выбор способа обхода: тогда приложение само ищет способ, с которым страница проходит. Если такого нет, ") +
+                        "поможет Wi-Fi или VPN с сервером."
                     Health.sitesOk < 0 -> "Сайты: движок обхода только что запущен заново, проверка ещё идёт. Результат появится на главном экране через несколько секунд."
                     !io.github.evgeniy04.zapretdroid.engine.StrategyTester.lastMeasured ->
                         "Сайты: не открываются, а подобрать способ обхода сейчас не получилось — не удалось узнать адреса проверочных сайтов (DNS не отвечает). Повторите проверку позже."

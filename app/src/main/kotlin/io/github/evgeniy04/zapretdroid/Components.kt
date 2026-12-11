@@ -49,6 +49,17 @@ object Components {
         return order.filter { it in on }.take(3)
     }
 
+    /**
+     * "Does a whole page load" checks for the groups that are on (see [TestSites.PAGES]). Not
+     * part of [kinds]: they are asked for rarely and never decide the quick self-check alone.
+     */
+    fun pages(p: Prefs): List<TestSites.Kind> = listOfNotNull(
+        TestSites.YOUTUBE_PAGE.takeIf { p.sitesYoutube }, TestSites.DISCORD_PAGE.takeIf { p.sitesDiscord },
+    )
+
+    /** The site group a page check speaks for, as the user knows it. */
+    fun pageTitle(k: TestSites.Kind): String = if (k === TestSites.YOUTUBE_PAGE) "YouTube" else "Discord"
+
     /** Names of the site groups that are on, for status lines. */
     fun siteNames(p: Prefs): String = listOfNotNull(
         "YouTube".takeIf { p.sitesYoutube }, "Discord".takeIf { p.sitesDiscord }, "другие сайты".takeIf { p.sitesOther },

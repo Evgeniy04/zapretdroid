@@ -253,6 +253,8 @@ class GuardService : Service() {
                     Health.sitesOk < 0 -> "Обход включён" to (Health.busy ?: "Проверяю, как он работает в этой сети…")
                     Health.sitesUnmeasured -> "Обход включён" to (Health.busy ?: "Для остальных заблокированных сайтов")
                     Health.sitesFine -> "Обход работает" to (Health.busy ?: "Заблокированные сайты открываются")
+                    Health.namesFine -> "Обход работает не полностью" to
+                        (Health.busy ?: (Health.cut.joinToString(" и ").ifEmpty { "Сайты" } + ": загрузка обрывается после первых килобайт"))
                     else -> "Обход работает не полностью" to (Health.busy ?: "Часть заблокированных сайтов в этой сети не открывается")
                 }
             }

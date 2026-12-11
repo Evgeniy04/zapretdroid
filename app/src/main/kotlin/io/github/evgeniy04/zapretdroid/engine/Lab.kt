@@ -375,6 +375,8 @@ object Lab {
     fun fetch(host: String, socksPort: Int, resolve: (String) -> InetAddress?): String {
         var path = "/"
         var total = 0L
+        // The names of the page checks are asked for by one at a time in the whole app.
+        if (TestSites.PAGES.any { host in it.names } && !StrategyTester.pacePages()) return "прервано"
         // The whole thing, redirects included: a connection that trickles must not hold the report.
         val deadline = System.nanoTime() + 30_000_000_000L
         repeat(3) {

@@ -4,6 +4,7 @@ import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.dpi.ChainPicker
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
+import io.github.evgeniy04.zapretdroid.core.dpi.Probe
 import io.github.evgeniy04.zapretdroid.core.dpi.RawTls
 import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
@@ -445,7 +446,102 @@ class CoreTest {
         assertEquals(TestSites.DISCORD, TestSites.kindOf("gateway.discord.gg"))
         assertNull(TestSites.kindOf("example.com"))
         // no name belongs to two kinds
-        val all = TestSites.ALL.flatMap { it.names }
+        val all = (TestSites.ALL + TestSites.PAGES).flatMap { it.names }
         assertEquals(all.size, all.toSet().size)
+        assertEquals(TestSites.DISCORD_PAGE, TestSites.kindOf("discord.com"))
+        // a page kind has one name and a path, and is not among the ordinary kinds
+        for (p in TestSites.PAGES) {
+            assertEquals(1, p.names.size)
+            assertTrue(p.page!!.startsWith("/"))
+            assertTrue(p !in TestSites.ALL)
+        }
+        val t = TestSites.targets(TestSites.pick(listOf(TestSites.DISCORD_PAGE, TestSites.RUTRACKER)))
+        assertEquals(listOf("discord.com" to "/", "rutracker.org" to null), t.map { it.host to it.page })
+    }
+
+    /** Gives [parts] one read at a time, then ends, stalls (a read timeout) or resets. */
+    private class Scripted(parts: List<ByteArray>, private val then: String) : java.io.InputStream() {
+        private val left = ArrayDeque(parts)
+        override fun read(): Int = throw UnsupportedOperationException()
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val p = left.removeFirstOrNull() ?: when (then) {
+                "end" -> return -1
+                "stall" -> throw java.net.SocketTimeoutException("read timed out")
+                else -> throw java.net.SocketException("Connection reset")
+            }
+            if (p.size > len) { left.addFirst(p.copyOfRange(len, p.size)); System.arraycopy(p, 0, b, off, len); return len }
+            System.arraycopy(p, 0, b, off, p.size)
+            return p.size
+        }
+    }
+
+    @Test fun pageDrain() {
+        val far = System.nanoTime() + 60_000_000_000L
+        fun head(extra: String, status: String = "200 OK") = "HTTP/1.1 $status\r\nServer: x\r\n$extra\r\n".toByteArray()
+        fun body(n: Int) = ByteArray(n) { 'a'.code.toByte() }
+        fun run(parts: List<ByteArray>, then: String, want: Int = Probe.PAGE_BYTES) = Probe.drain(Scripted(parts, then), want, far)
+
+        // a large page that keeps coming: enough is enough, the rest is not read
+        run(listOf(head("Content-Length: 500000\r\n")) + List(10) { body(8000) }, "stall").let {
+            assertEquals(Probe.End.ENOUGH, it.end); assertTrue(it.http); assertEquals(200, it.status)
+            assertTrue(it.bytes >= Probe.PAGE_BYTES && it.bytes < Probe.PAGE_BYTES + 8192)
+        }
+        // the 16 KB curtain: headers and some kilobytes, then silence
+        run(listOf(head("Content-Length: 500000\r\n"), body(8000), body(6000)), "stall").let {
+            assertEquals(Probe.End.CUT, it.end); assertTrue(it.http); assertTrue(it.bytes > 14000)
+        }
+        // the same with a reset, and with an early end of a body of known length
+        assertEquals(Probe.End.CUT, run(listOf(head("Content-Length: 500000\r\n"), body(9000)), "reset").end)
+        assertEquals(Probe.End.CUT, run(listOf(head("Content-Length: 500000\r\n"), body(9000)), "end").end)
+        // a chunked body that never got its last chunk
+        assertEquals(Probe.End.CUT, run(listOf(head("Transfer-Encoding: chunked\r\n"), "1f40\r\n".toByteArray(), body(8000)), "end").end)
+        // a short answer that is complete says nothing about the curtain: not "cut"
+        assertEquals(Probe.End.COMPLETE, run(listOf(head("Content-Length: 1000\r\n"), body(1000)), "stall").end)
+        assertEquals(Probe.End.COMPLETE, run(listOf(head("Content-Length: 0\r\nLocation: https://other.example/\r\n", "302 Found")), "stall").end)
+        assertEquals(Probe.End.COMPLETE, run(listOf(head("", "304 Not Modified")), "stall").end)
+        assertEquals(Probe.End.COMPLETE,
+            run(listOf(head("Transfer-Encoding: chunked\r\n"), "3e8\r\n".toByteArray(), body(1000), "\r\n0\r\n\r\n".toByteArray()), "stall").end)
+        // the last chunk split between two reads
+        assertEquals(Probe.End.COMPLETE,
+            run(listOf(head("Transfer-Encoding: chunked\r\n"), "3e8\r\n".toByteArray(), body(1000), "\r\n0\r".toByteArray(), "\n\r\n".toByteArray()), "stall").end)
+        // a last chunk with a trailer is still the end
+        assertEquals(Probe.End.COMPLETE,
+            run(listOf(head("Transfer-Encoding: chunked\r\n"), "3e8\r\n".toByteArray(), body(1000), "\r\n0\r\nX-T: 1\r\n\r\n".toByteArray()), "end").end)
+        // headers that end with "0", or chunk data that does, are not a last chunk
+        assertEquals(Probe.End.CUT, run(listOf(head("Transfer-Encoding: chunked\r\nAge: 0\r\n")), "stall").end)
+        assertEquals(Probe.End.CUT,
+            run(listOf(head("Transfer-Encoding: chunked\r\n"), "1f40\r\n".toByteArray(), body(100) + "0\r\n\r\n".toByteArray()), "stall").end)
+        // a chunk size with an extension, sizes in upper case, several chunks, headers and body in one read
+        assertEquals(Probe.End.COMPLETE,
+            run(listOf(head("Transfer-Encoding: chunked\r\n") + "A;x=1\r\n".toByteArray() + body(10) + "\r\n5\r\n".toByteArray() + body(5) + "\r\n0\r\n\r\n".toByteArray()), "stall").end)
+        // an interim answer first, then the real one; both a length and chunks: the chunks decide
+        run(listOf("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n".toByteArray() + head("Content-Length: 5\r\n"), "hello".toByteArray()), "stall").let {
+            assertEquals(Probe.End.COMPLETE, it.end); assertEquals(200, it.status); assertTrue(it.http)
+        }
+        assertEquals(Probe.End.CUT, run(listOf("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(), head("Content-Length: 500000\r\n"), body(9000)), "stall").end)
+        assertEquals(Probe.End.CUT,
+            run(listOf(head("Content-Length: 3\r\nTransfer-Encoding: chunked\r\n"), "1f40\r\n".toByteArray(), body(100)), "stall").end)
+        // a chunk size too long to be a number is never taken for the last chunk
+        assertEquals(Probe.End.CUT,
+            run(listOf(head("Transfer-Encoding: chunked\r\n"), "0000000000000000\r\n\r\n".toByteArray()), "stall").end)
+        // a long interim answer, then a complete one, in reads of 5000
+        (("HTTP/1.1 103 Early Hints\r\nLink: " + "a".repeat(12000) + "\r\n\r\n").toByteArray() +
+            head("X-Pad: " + "b".repeat(5000) + "\r\nContent-Length: 300\r\n") + body(300)).let { all ->
+            val parts = (all.indices step 5000).map { all.copyOfRange(it, minOf(it + 5000, all.size)) }
+            run(parts, "stall").let { assertEquals(Probe.End.COMPLETE, it.end); assertEquals(200, it.status) }
+        }
+        // headers that never end are given up
+        assertEquals(Probe.End.CLOSED, run(listOf("HTTP/1.1 200 OK\r\nX: ".toByteArray()) + List(5) { body(5000) }, "stall", want = 1 shl 20).end)
+        // headers split between reads
+        run(listOf("HTTP/1.1 200 OK\r\nContent-Le".toByteArray(), "ngth: 5\r\n\r".toByteArray(), "\nhello".toByteArray()), "stall").let {
+            assertEquals(Probe.End.COMPLETE, it.end); assertEquals(200, it.status)
+        }
+        // no length, the server simply closes: cannot tell, not "cut"
+        assertEquals(Probe.End.CLOSED, run(listOf(head(""), body(3000)), "end").end)
+        // nothing at all, or something that is not HTTP
+        run(emptyList(), "stall").let { assertEquals(Probe.End.CUT, it.end); assertTrue(!it.http); assertEquals(0L, it.bytes) }
+        assertTrue(!run(listOf("\u0015\u0003\u0003".toByteArray()), "end").http)
+        // data still coming when the time is up: slow, not cut
+        assertEquals(Probe.End.SLOW, Probe.drain(Scripted(listOf(head("Content-Length: 500000\r\n"), body(4000), body(4000)), "stall"), Probe.PAGE_BYTES, System.nanoTime() - 1).end)
     }
 }

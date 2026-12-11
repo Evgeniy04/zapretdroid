@@ -327,7 +327,9 @@ class DiagActivity : Activity() {
         line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
             "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}")
         val checkedAgo = if (Health.checkedAt == 0L) "ещё не закончена" else "${(System.currentTimeMillis() - Health.checkedAt) / 1000} с назад"
-        line("Самопроверка ($checkedAgo): сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, Telegram ${if (Health.tgChecked) Health.tgRoute ?: "нет пути" else "не проверялся"}")
+        line("Самопроверка ($checkedAgo): сеть ${Health.net}, сайты ${Health.sitesOk}/${Health.sitesTotal}, страницы целиком: ${
+            Health.cut.let { c -> if (c.isNotEmpty()) "обрыв у ${c.joinToString(", ")}" else if (Health.pagesAt == 0L) "не проверялись"
+                else if (Health.pagesMeasured) "обрывов нет" else "ответы короткие, судить не по чему" }}, Telegram ${if (Health.tgChecked) Health.tgRoute ?: "нет пути" else "не проверялся"}")
         for (k in listOf("wifi", "cell", "eth", "other")) {
             val d = prefs.testDetailFor(k)
             if (d.isNotEmpty()) line("Подбор ($k): $d")

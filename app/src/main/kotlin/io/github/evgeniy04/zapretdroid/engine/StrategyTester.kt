@@ -34,6 +34,8 @@ object StrategyTester {
     data class Item(
         val id: String, val title: String, val ok: Set<String>, val total: Int, val ms: Long,
         val tried: Set<String> = emptySet(),
+        /** Page kinds whose page began to load and was cut off (see [Probe.Result.cut]). */
+        val cut: Set<String> = emptySet(),
     )
     data class Report(val baseline: Item, val items: List<Item>, val chain: List<String>)
 
@@ -42,6 +44,36 @@ object StrategyTester {
     // an operator's address translation) reacts to badly.
     private const val PARALLEL = 2
     private const val TIMEOUT_MS = 5000
+
+    // Step 3: strategies tried, one after another, when a page is cut off with the chosen one.
+    // First those that show the filter an approved name before the real one (a connection that
+    // looks like one to an approved site is reported not to get the byte budget), then one of
+    // each other idea. A search tries a few of them and the next search goes on from there.
+    private val PAGE_FIRST = listOf(
+        "fake_md5_vk", "fake_sni_ya", "hostfakesplit", "tlsrec_sni_mid", "split_sni_mid", "oob_tlsrec_end", "fake_tlsrec", "disorder_sni",
+    )
+    private const val PAGE_TRIES = 4
+    /**
+     * Between two requests for a page: every one of them goes to the same single name, and
+     * filtering equipment is reported to punish more than three connections to a name a minute.
+     */
+    const val PAGE_PAUSE_MS = 20_000L
+    /** When a page was last asked for, by the search or by the self-check (elapsed realtime). */
+    @Volatile private var lastPageAt = 0L
+
+    /**
+     * Waits until a page may be asked for again and takes the turn. False if interrupted. For
+     * everything in the app that opens the name of a page kind (the lab and the report too).
+     */
+    @Synchronized
+    fun pacePages(): Boolean {
+        val wait = lastPageAt + PAGE_PAUSE_MS - android.os.SystemClock.elapsedRealtime()
+        if (lastPageAt != 0L && wait > 0) {
+            try { Thread.sleep(wait) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); return false }
+        }
+        lastPageAt = android.os.SystemClock.elapsedRealtime()
+        return true
+    }
 
     private val running = AtomicBoolean(false)
     val isRunning get() = running.get()
@@ -61,7 +93,10 @@ object StrategyTester {
      *  0. every kind of site without any bypass - what does not open is what has to be solved;
      *  1. every strategy against up to three of those kinds, two at a time, until one opens
      *     them all;
-     *  2. the best two of them against the remaining kinds - the chain is built from both steps.
+     *  2. the best two of them against the remaining kinds - the chain is built from both steps;
+     *  3. does a whole page load (see [TestSites.PAGES]) with the strategy of the chain that
+     *     serves the site? Only if it is cut off: a few more strategies, one at a time, against
+     *     that page; one that gets it through is put first if nothing is lost by that.
      */
     fun run(ctx: Context, progress: (String) -> Unit = {}): Report? {
         if (!running.compareAndSet(false, true)) return null
@@ -77,6 +112,7 @@ object StrategyTester {
             // Only what the engine is supposed to open with the current settings: a group of
             // sites that is switched off, or sites outside the lists with "listed sites only",
             // must not decide which strategy is chosen.
+            val pages = io.github.evgeniy04.zapretdroid.Components.pages(prefs)
             val kindsAll = io.github.evgeniy04.zapretdroid.Components.kinds(prefs)
             val baseline = runOne(ctx, files, null, resolved(kindsAll, names), names)
             lastMeasured = baseline.tried.isNotEmpty()
@@ -140,10 +176,9 @@ object StrategyTester {
                 progress("Подбираю способ обхода: проверяю лучшие, ${i + 1} из ${candidates.size}…")
                 val s = Strategies.byId(c.id)
                 val more = if (s == null || restKinds.isEmpty()) null else runOne(ctx, files, s, resolved(restKinds, names), names)
-                items += if (more == null) c else c.copy(
-                    ok = c.ok + more.ok, total = c.total + more.total, ms = c.ms + more.ms, tried = c.tried + more.tried,
-                )
+                items += if (more == null) c else c.plus(more)
             }
+
             val sorted = items.sortedWith(compareByDescending<Item> { it.ok.size }.thenBy { it.ms })
             // Not more than two in a chain: every fall-back to the next strategy is one more
             // connection to the same site within seconds.
@@ -152,13 +187,133 @@ object StrategyTester {
             // costs a restart of the engine and everything it has learnt about the sites.
             // A strategy of the chain in use that did not get into step 2 is counted by what it
             // opened in step 1.
-            val byId = quick.associateBy { it.id } + items.associateBy { it.id }
+            var byId = quick.associateBy { it.id } + items.associateBy { it.id }
             fun cover(ids: List<String>) = ids.flatMap { byId[it]?.ok ?: emptySet() }.toSet().size
             fun first(ids: List<String>) = ids.firstOrNull()?.let { byId[it]?.ok?.size } ?: 0
-            val keep = prefs.strategyMode == "auto" && chain.isNotEmpty() && current.isNotEmpty() &&
+            var keep = prefs.strategyMode == "auto" && chain.isNotEmpty() && current.isNotEmpty() &&
                 (cover(chain) < cover(current) || (cover(chain) == cover(current) && first(chain) <= first(current)))
+            // A chain led by the strategy that an earlier search found to get a whole page
+            // through gives way only to one that opens more kinds of sites - not to an equal one
+            // in another order (which would start with a strategy that cuts the page again).
+            if (!keep && pages.isNotEmpty() && prefs.strategyMode == "auto" && chain.isNotEmpty() &&
+                current.firstOrNull() == prefs.pageStrategyFor(netKey) && cover(chain) <= cover(current)) keep = true
             // Kept means untouched: nothing is written, the engine is not restarted.
             if (keep) chain = current
+
+            // Step 3. The names answer - does a whole page load? Asked of the strategy of the
+            // chain that serves the site: the first one that opens its names. byedpi moves on
+            // to the next strategy only when a connection fails at its very start, never when a
+            // page stalls half-way, so whoever opens the names carries the whole page.
+            // If a page is cut off (twice in a row), other strategies are tried against it,
+            // slowly: the other one of the chain, then a few from a list. One that gets the page
+            // through is put first - if the new chain still opens everything the old one opens
+            // and no page that loads now is handed to a strategy that was not seen to load it.
+            val pageNotes = ArrayList<String>()
+            if (pages.isNotEmpty() && chain.isNotEmpty() && sameNet()) {
+                progress("Подбираю способ обхода: проверяю, загружаются ли страницы целиком…")
+                // Every strategy of the chain measured on every kind: who serves what must be known.
+                fun complete(id: String): Item? {
+                    val s = Strategies.byId(id) ?: return byId[id]
+                    val known = byId[id]
+                    val missing = kindsAll.filter { known == null || it.id !in known.tried }
+                    if (missing.isEmpty()) return known
+                    val extra = runOne(ctx, files, s, resolved(missing, names), names)
+                    val full = if (known == null) extra else known.plus(extra)
+                    byId = byId + (id to full)
+                    return full
+                }
+                fun okOf(id: String) = byId[id]?.ok ?: emptySet()
+                chain.forEach { complete(it) }
+                val old = chain
+                val oldCover = old.flatMap { okOf(it) }.toSet()
+                // "да" = loads, "обрыв" = cut off twice, absent = could not be told; [servedBy] =
+                // the strategy of the old chain a page was measured with. The first strategy is
+                // asked for every page (it is what the engine applies first, whatever one try of
+                // its names said); a later one only for a page the first one said nothing about
+                // and whose names the first one does not open.
+                val state = HashMap<String, String>()
+                val servedBy = HashMap<String, String>()
+                for ((n, id) in old.withIndex()) {
+                    val s = Strategies.byId(id) ?: continue
+                    val ask = pages.filter { p ->
+                        p.id !in state && (n == 0 || (TestSites.parentOf(p).id !in okOf(old[0]) && TestSites.parentOf(p).id in okOf(id)))
+                    }
+                    if (ask.isEmpty()) continue
+                    val r = pageTry(ctx, files, s, ask, names, confirm = true)
+                    for (p in ask) {
+                        if (p.id in r.ok) state[p.id] = "да" else if (p.id in r.cut) state[p.id] = "обрыв" else continue
+                        servedBy[p.id] = id
+                    }
+                    pageNotes += "$id: " + ask.joinToString(" ") { it.id + "=" + (state[it.id] ?: "неясно") }
+                }
+                // Who would serve page [p] in chain [ids]: the strategy it was measured with if
+                // that one is still ahead of every other that opens its names, else the first
+                // one that opens them.
+                fun server(ids: List<String>, p: TestSites.Kind): String? {
+                    val byNames = ids.firstOrNull { TestSites.parentOf(p).id in okOf(it) }
+                    val seen = servedBy[p.id]
+                    return if (seen != null && seen in ids && (byNames == null || ids.indexOf(seen) <= ids.indexOf(byNames))) seen else byNames
+                }
+                val stuck = pages.filter { state[it.id] == "обрыв" }
+                if (stuck.isNotEmpty()) {
+                    val from = prefs.pageTryIndexFor(netKey)
+                    val listed = PAGE_FIRST.indices.map { PAGE_FIRST[(from + it) % PAGE_FIRST.size] }
+                    // The strategies of the chain that do not serve a stuck page go first: one of
+                    // them may be the one that was found to load it last time.
+                    val servers = stuck.mapNotNull { servedBy[it.id] }.toSet()
+                    val remembered = prefs.pageStrategyFor(netKey)
+                    val ahead = (listOf(remembered) + old).filter { it.isNotEmpty() && it !in servers }.distinct()
+                    val order = ahead + listed.filter { it !in ahead && it !in servers }
+                    var usedListed = 0
+                    var tries = 0
+                    for (id in order) {
+                        if (tries >= PAGE_TRIES || !sameNet() || Thread.currentThread().isInterrupted) break
+                        if (id !in ahead) usedListed = listed.indexOf(id) + 1
+                        val s = Strategies.byId(id) ?: continue
+                        // Not one already known to fail on a kind that no strategy of the chain
+                        // could open in its place: it cannot keep what the chain opens.
+                        val known = byId[id]
+                        val lost = if (known == null) emptySet() else oldCover.filter { it in known.tried && it !in known.ok }.toSet()
+                        if (lost.isNotEmpty() && old.none { it != id && okOf(it).containsAll(lost) }) continue
+                        // Nor one known not to open the names of the site whose page is stuck.
+                        // (One try of the names is not held against a strategy of the chain itself.)
+                        if (id !in ahead && known != null && stuck.all { p -> TestSites.parentOf(p).id.let { it in known.tried && it !in known.ok } }) continue
+                        tries++
+                        progress("Подбираю способ обхода: ищу способ, с которым страница грузится целиком, $tries из $PAGE_TRIES…")
+                        // Asked for every page at once (they are different names): what it does
+                        // to the pages that are not stuck is part of the answer.
+                        val r = pageTry(ctx, files, s, pages, names, confirm = false)
+                        if (stuck.none { it.id in r.ok }) { pageNotes += "$id: " + if (stuck.any { it.id in r.cut }) "обрыв" else "нет"; continue }
+                        if (pages.any { it !in stuck && it.id in r.cut }) { pageNotes += "$id: одну страницу проходит, другую обрывает"; continue }
+                        // It gets a page through. What else does it open?
+                        val full = complete(id)
+                        if (full == null) continue
+                        // First place for it, and behind it the strategy of the old chain that adds most.
+                        val second = old.filter { it != id }.maxByOrNull { (okOf(it) - full.ok).size }
+                        val next = listOfNotNull(id, second)
+                        if (!next.flatMap { okOf(it) }.toSet().containsAll(oldCover)) {
+                            pageNotes += "$id: страницу проходит, но с ним открылось бы меньше сайтов"
+                            continue
+                        }
+                        // A page that loads now stays with its strategy, or goes to this one - and
+                        // then this one must have been seen to load it just now.
+                        val loading = pages.filter { state[it.id] == "да" }
+                        if (loading.any { p -> server(next, p).let { it != servedBy[p.id] && !(it == id && p.id in r.ok) } }) {
+                            pageNotes += "$id: страницу проходит, но другая страница перешла бы к способу, с которым она не проверена"
+                            continue
+                        }
+                        // The result belongs to the network it was measured on.
+                        if (!sameNet()) break
+                        pageNotes += "$id: да, ставлю первым"
+                        chain = next
+                        prefs.setPageStrategyFor(netKey, id)
+                        break
+                    }
+                    if (sameNet() && usedListed > 0) prefs.setPageTryIndexFor(netKey, (from + usedListed) % PAGE_FIRST.size)
+                }
+                // Whatever came out: the chain in use is not "replaced" by itself.
+                keep = chain == current
+            }
             // Only if the network did not change under the test: the result belongs to that network.
             val sameNet = sameNet()
             if (chain.isNotEmpty() && sameNet && !keep) prefs.setTestedChainFor(netKey, chain)
@@ -180,6 +335,7 @@ object StrategyTester {
                     if (items.isEmpty()) "ничего не открылось"
                     else items.joinToString(", ") { "${it.id} ${it.ok.size}/${it.total} [${it.ok.joinToString(" ")}]" }
                 )
+                if (pageNotes.isNotEmpty()) append("; страницы целиком: ${pageNotes.joinToString(", ")}")
             })
             AppLog.i("tester", "подбор завершён: ${prefs.lastTestSummary}")
             return Report(baseline, sorted, chain)
@@ -189,12 +345,17 @@ object StrategyTester {
         }
     }
 
+    /** Two measurements of one strategy on different kinds of sites, as one. */
+    private fun Item.plus(o: Item) = copy(
+        ok = ok + o.ok, total = total + o.total, ms = ms + o.ms, tried = tried + o.tried, cut = cut + o.cut,
+    )
+
     private fun failed(s: Strategy?, total: Int) =
         Item(s?.id ?: "none", s?.title ?: "Без обхода", emptySet(), total, Long.MAX_VALUE / 4)
 
     /** Opens [targets] through a byedpi of its own that knows only strategy [s] (none = no bypass). */
     private fun probeWith(
-        ctx: Context, files: EngineFiles, s: Strategy?, targets: List<String>,
+        ctx: Context, files: EngineFiles, s: Strategy?, targets: List<Probe.Target>,
         resolve: ((String) -> InetAddress?)?, timeoutMs: Int,
     ): List<Probe.Result>? {
         val port = ByedpiProcess.freePort()
@@ -209,7 +370,7 @@ object StrategyTester {
         instances.incrementAndGet()
         try {
             if (!p.start()) return null
-            return Probe.checkAll(port, targets, timeoutMs, resolve)
+            return Probe.checkTargets(port, targets, timeoutMs, resolve)
         } finally {
             p.stop()
             instances.decrementAndGet()
@@ -233,13 +394,44 @@ object StrategyTester {
 
     private fun runOne(ctx: Context, files: EngineFiles, s: Strategy?, picked: List<Pair<TestSites.Kind, String>>, names: Names): Item {
         if (picked.isEmpty()) return failed(s, 0)
-        val res = probeWith(ctx, files, s, picked.map { it.second }, names::get, TIMEOUT_MS) ?: return failed(s, picked.size)
+        val res = probeWith(ctx, files, s, TestSites.targets(picked), names::get, TIMEOUT_MS) ?: return failed(s, picked.size)
+        val ok = HashSet<String>()
+        val cut = HashSet<String>()
+        val tried = HashSet<String>()
+        picked.forEachIndexed { i, (k, _) ->
+            val r = res.getOrNull(i)
+            if (k.page == null) {
+                tried += k.id
+                if (r != null && r.ok) ok += k.id
+            } else if (r != null && (r.deep || r.cut)) {
+                // A page has three outcomes: it loads, it is cut off, or the answer was too short
+                // or too slow to tell - and that third one is not a measurement at all.
+                tried += k.id
+                if (r.deep) ok += k.id else cut += k.id
+            }
+        }
         return Item(
-            s?.id ?: "none", s?.title ?: "Без обхода",
-            res.filter { it.ok }.mapNotNull { r -> picked.firstOrNull { it.second == r.host }?.first?.id }.toSet(), picked.size,
+            s?.id ?: "none", s?.title ?: "Без обхода", ok, picked.size,
             res.filter { it.ok }.sumOf { it.ms } + res.count { !it.ok } * TIMEOUT_MS.toLong(),
-            picked.map { it.first.id }.toSet(),
+            tried, cut,
         )
+    }
+
+    /**
+     * Strategy [s] against page kinds, not sooner than [PAGE_PAUSE_MS] after the last request for
+     * a page. In the result [Item.ok] are the pages that load and [Item.cut] those cut off. With
+     * [confirm] a page that was cut off is asked for once more: only twice in a row counts, a
+     * mobile link has bad seconds of its own.
+     */
+    private fun pageTry(
+        ctx: Context, files: EngineFiles, s: Strategy, pages: List<TestSites.Kind>, names: Names, confirm: Boolean,
+    ): Item {
+        if (!pacePages()) return failed(s, 0)
+        val r = runOne(ctx, files, s, resolved(pages, names), names)
+        if (!confirm || r.cut.isEmpty()) return r
+        if (!pacePages()) return r.copy(cut = emptySet())
+        val again = runOne(ctx, files, s, resolved(pages.filter { it.id in r.cut }, names), names)
+        return r.copy(ok = r.ok + again.ok, cut = again.cut)
     }
 
     /**
@@ -251,7 +443,7 @@ object StrategyTester {
      */
     fun control(
         ctx: Context, s: Strategy, hosts: List<String>, resolve: ((String) -> InetAddress?)?, timeoutMs: Int = 7000,
-    ): List<Probe.Result>? = probeWith(ctx, EngineFiles(ctx), s, hosts, resolve, timeoutMs)
+    ): List<Probe.Result>? = probeWith(ctx, EngineFiles(ctx), s, hosts.map { Probe.Target(it) }, resolve, timeoutMs)
 
     /**
      * Addresses of test sites, looked up when first needed through the app's encrypted DNS (the
@@ -315,10 +507,34 @@ object StrategyTester {
         // 5 s); the engine then remembers what worked. So: a generous time limit, and one more
         // try for the kinds that failed - on another name of the same kind, so that one name is
         // not asked for twice in a row.
-        val first = Probe.checkAll(port, TestSites.pick(kinds).map { it.second }, 9000, resolve)
-        val failedKinds = first.filter { !it.ok }.mapNotNull { TestSites.kindOf(it.host) }
+        val picks = TestSites.pick(kinds)
+        val first = Probe.checkTargets(port, TestSites.targets(picks), 9000, resolve)
+        val failedKinds = picks.filterIndexed { i, _ -> !first[i].ok }.map { it.first }
         val second = if (failedKinds.isEmpty() || failedKinds.size == kinds.size && first.all { it.stage == "DNS" }) emptyList()
-            else Probe.checkAll(port, TestSites.pick(failedKinds).map { it.second }, 9000, resolve)
+            else Probe.checkTargets(port, TestSites.targets(TestSites.pick(failedKinds)), 9000, resolve)
         return (first.count { it.ok } + second.count { it.ok }) to kinds.size
+    }
+
+    /**
+     * Does a whole page load through the running engine (see [TestSites.PAGES])? One result per
+     * kind. A page that was cut off is asked for once more after [PAGE_PAUSE_MS]: only twice in a
+     * row counts, a mobile link has bad seconds of its own. Empty if interrupted.
+     */
+    fun pageCheck(e: Engine, pages: List<TestSites.Kind>): List<Pair<TestSites.Kind, Probe.Result>> {
+        val port = e.socksPort
+        if (port <= 0 || pages.isEmpty()) return emptyList()
+        val doh = e.doh
+        val resolve: ((String) -> InetAddress?)? = if (doh != null) { h -> doh.lookup(h).firstOrNull() } else null
+        val picks = TestSites.pick(pages)
+        if (!pacePages()) return emptyList()
+        val first = Probe.checkTargets(port, TestSites.targets(picks), 9000, resolve)
+        val again = picks.filterIndexed { i, _ -> first[i].cut }
+        if (again.isEmpty()) return picks.mapIndexed { i, (k, _) -> k to first[i] }
+        if (!pacePages()) return emptyList()
+        val second = Probe.checkTargets(port, TestSites.targets(again), 9000, resolve)
+        return picks.mapIndexed { i, (k, _) ->
+            val j = again.indexOfFirst { it.first === k }
+            k to (if (j >= 0) second[j] else first[i])
+        }
     }
 }

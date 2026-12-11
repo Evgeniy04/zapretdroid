@@ -22,6 +22,25 @@ object Care {
     val isRunning get() = running.get()
 
     private const val RETEST_EVERY_MS = 6 * 3600_000L
+    /** The same when the only trouble is pages that are cut off: an operator's rule does not change by the hour. */
+    private const val RETEST_PAGES_EVERY_MS = 24 * 3600_000L
+    /** How often whole pages are downloaded to see whether they load (tens of kilobytes each time). */
+    private const val PAGES_EVERY_MS = 3 * 3600_000L
+
+    /**
+     * A fresh engine takes over what was found a moment ago on the same kind of network with the
+     * same chain: a link that goes down and up again must not cost a download every time. Not for
+     * long - "Wi-Fi" an hour later may be another Wi-Fi.
+     */
+    private const val PAGES_CARRY_MS = 20 * 60_000L
+
+    /** What the last look at whole pages found on a network with a given chain: [at] is elapsed realtime. */
+    private class Pages(val at: Long, val sig: String, val cut: List<String>)
+    private val pagesByNet = java.util.concurrent.ConcurrentHashMap<String, Pages>()
+    /** When each site group's page was last seen cut off (elapsed realtime). */
+    private val cutSeenAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** How long "cut off" is believed without being seen again (a page may stop being measurable). */
+    private const val CUT_KEPT_MS = 24 * 3600_000L
     /** A fresh engine as a cure is tried not more often than this. */
     private const val REPAIR_EVERY_MS = 10 * 60_000L
     /** ... and much more rarely once it did not help. */
@@ -91,9 +110,62 @@ object Care {
         if (kinds.isNotEmpty()) Health.busy("Проверяю, открываются ли сайты…")
         val (ok, total) = if (kinds.isEmpty()) 0 to 0 else StrategyTester.quickCheck(e, kinds)
         if (stale()) return
+        // The names answer - but does a whole page load? Some operators let the first kilobytes
+        // of a connection to a foreign hosting company through and drop the rest. Looked at
+        // rarely (it costs tens of kilobytes): once in a few hours for an engine, and only
+        // through an engine whose names are fine - one that is about to be cured or replaced
+        // would say nothing about the page. The result of the names is shown together with
+        // the one of the pages, so that the status does not go green first and amber after.
+        val pageKinds = Components.pages(prefs)
+        if (pageKinds.isEmpty()) {
+            if (Health.cut.isNotEmpty() || Health.pagesMeasured) Health.pages(emptyList(), measured = false)
+        } else if (ok * 3 >= total * 2) {
+            val sig = (if (prefs.strategyMode == "custom") prefs.customArgs else EngineFiles.chain(prefs).joinToString(",") { it.id }) +
+                "|" + pageKinds.joinToString(",") { it.id }
+            val nowRt = android.os.SystemClock.elapsedRealtime()
+            val looked = Health.pagesAt != 0L && nowRt - Health.pagesAt < PAGES_EVERY_MS
+            val carry = if (Health.pagesAt != 0L) null else pagesByNet[key]?.takeIf { it.sig == sig && nowRt - it.at < PAGES_CARRY_MS }
+            if (!deep && looked) {
+                // this engine has looked not long ago
+            } else if (!deep && carry != null) {
+                carry.cut.forEach { cutSeenAt.putIfAbsent(it, carry.at) }
+                Health.pages(carry.cut, measured = true, at = carry.at)
+            } else {
+                Health.busy("Проверяю, загружаются ли страницы целиком…")
+                val res = try { StrategyTester.pageCheck(e, pageKinds) } catch (ex: Exception) { emptyList() }
+                if (stale()) return
+                // A page that loaded or was cut off changes what is known about its group; a
+                // short answer, a slow one or none at all leaves it as it was.
+                // (Not for ever: a "cut off" that could not be confirmed for a day is dropped.)
+                // A fresh engine starts from what the previous one found a moment ago.
+                val before = if (Health.pagesAt == 0L && carry != null) carry.cut.onEach { cutSeenAt.putIfAbsent(it, carry.at) } else Health.cut
+                val cut = pageKinds.map { Components.pageTitle(it) }.filter { title ->
+                    val r = res.firstOrNull { Components.pageTitle(it.first) == title }?.second
+                    when {
+                        r != null && r.cut -> { cutSeenAt[title] = nowRt; true }
+                        r != null && r.deep -> false
+                        else -> title in before && nowRt - (cutSeenAt[title] ?: 0L) < CUT_KEPT_MS
+                    }
+                }
+                val measured = res.any { it.second.deep || it.second.cut }
+                if (measured) pagesByNet[key] = Pages(nowRt, sig, cut)
+                if (cut.isNotEmpty() && cut != before) AppLog.w("care", "страницы начинают загружаться и обрываются: ${cut.joinToString(", ")}")
+                // (Also when nothing was measured: the time is noted, the next look is in a few hours.)
+                Health.pages(cut, measured = measured || Health.pagesMeasured)
+                AppLog.i("care", "страницы целиком: " + if (res.isEmpty()) "проверка прервана" else res.joinToString(", ") { (k, r) ->
+                    k.id + " " + when {
+                        r.cut -> "обрыв после ${r.bytes / 1024} КБ"
+                        r.deep -> "загружается"
+                        r.ok -> "ответ короткий или медленный (${r.bytes} байт), судить не по чему"
+                        else -> "не открылась (этап ${r.stage.ifEmpty { "?" }})"
+                    }
+                })
+            }
+        }
         Health.sites(ok, total)
+        val namesFine = Health.namesFine
         val fine = Health.sitesFine
-        if (fine && kinds.isNotEmpty()) Health.net(Health.Net.OK)
+        if (namesFine && kinds.isNotEmpty()) Health.net(Health.Net.OK)
         else {
             // Ordinary blocking or a network where nothing foreign gets through at all?
             // A network that wants a sign-in page first is neither blocked nor a white list.
@@ -145,7 +217,7 @@ object Care {
                                 // A fresh engine that does not open the sites either (measured, not
                                 // "no result"): restarting it again and again would only keep
                                 // cutting connections.
-                                if (Health.sitesOk >= 0 && !Health.sitesFine) lastRepairAt = nowMs + REPAIR_BACKOFF_MS
+                                if (Health.sitesOk >= 0 && !Health.namesFine) lastRepairAt = nowMs + REPAIR_BACKOFF_MS
                             }
                             return
                         }
@@ -162,10 +234,12 @@ object Care {
         // What works is left alone: tuning means dozens of test connections to blocked sites
         // and a new engine afterwards. It runs when sites do not open (at once on a network never
         // tuned for, otherwise not more often than every few hours) or when the user asks.
-        val due = deep || neverTested || System.currentTimeMillis() - prefs.lastAutoTestAt(key) >= RETEST_EVERY_MS
+        val every = if (namesFine) RETEST_PAGES_EVERY_MS else RETEST_EVERY_MS
+        val due = deep || neverTested || System.currentTimeMillis() - prefs.lastAutoTestAt(key) >= every
         // (When the user asks, the search also runs for "other sites" alone.)
         if (auto && due && (!fine || deep) && Components.kinds(prefs).isNotEmpty()) {
-            if (neverTested && !deep) AppLog.i("care", "сайты не открываются — подбираю способ обхода для этой сети")
+            if (neverTested && !deep) AppLog.i("care", if (namesFine) "страницы обрываются — ищу способ обхода, с которым они загружаются"
+                else "сайты не открываются — подбираю способ обхода для этой сети")
             val lastTest = prefs.lastAutoTestAt(key)
             prefs.setLastAutoTestAt(key, System.currentTimeMillis())
             val before = EngineFiles.chain(prefs)

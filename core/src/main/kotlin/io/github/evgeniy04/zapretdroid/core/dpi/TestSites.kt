@@ -18,15 +18,18 @@ import java.util.concurrent.atomic.AtomicInteger
  * www.youtube.com would trip exactly that and then measure their own punishment.
  */
 object TestSites {
-    class Kind(val id: String, val names: List<String>) {
+    /**
+     * [page]: for a kind that checks whether a whole page loads - the path of a page of its
+     * (single) name that is much larger than [Probe.PAGE_BYTES]; null for an ordinary kind.
+     */
+    class Kind(val id: String, val names: List<String>, val page: String? = null) {
         private val turn = AtomicInteger()
         /** The next name of this kind (round robin over the whole app). */
         fun next(): String = names[Math.floorMod(turn.getAndIncrement(), names.size)]
     }
 
     val YOUTUBE = Kind("youtube", listOf(
-        "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "studio.youtube.com",
-        "tv.youtube.com",
+        "m.youtube.com", "music.youtube.com", "youtu.be", "studio.youtube.com", "tv.youtube.com",
     ))
     val YTIMG = Kind("ytimg", listOf(
         "i.ytimg.com", "s.ytimg.com", "yt3.ggpht.com", "i9.ytimg.com", "yt4.ggpht.com",
@@ -35,8 +38,7 @@ object TestSites {
         "redirector.googlevideo.com", "manifest.googlevideo.com", "youtubei.googleapis.com",
     ))
     val DISCORD = Kind("discord", listOf(
-        "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com", "discord.gg",
-        "gateway.discord.gg",
+        "discordapp.com", "ptb.discord.com", "canary.discord.com", "discord.gg", "gateway.discord.gg",
     ))
     val DISCORD_CDN = Kind("discord-cdn", listOf(
         "cdn.discordapp.com", "media.discordapp.net", "images-ext-1.discordapp.net", "dl.discordapp.net",
@@ -45,6 +47,19 @@ object TestSites {
     val INSTAGRAM = Kind("instagram", listOf("www.instagram.com", "instagram.com", "i.instagram.com", "graph.instagram.com"))
     val X = Kind("x", listOf("x.com", "twitter.com", "api.x.com", "abs.twimg.com"))
     val RUTRACKER = Kind("rutracker", listOf("rutracker.org"))
+
+    // Does a whole page load, not only the first bytes of an answer? One name each: there is no
+    // other page of the kind known to be large. So these are asked for rarely and never twice
+    // within seconds: by the self-check once in a few hours, by the search for a strategy only
+    // for the strategy it is about to choose. Their names are kept out of the ordinary kinds,
+    // so that no other check knocks on them.
+    val YOUTUBE_PAGE = Kind("youtube-page", listOf("www.youtube.com"), "/")
+    val DISCORD_PAGE = Kind("discord-page", listOf("discord.com"), "/")
+    /** Not part of [ALL]: they are a different question, asked separately. */
+    val PAGES = listOf(YOUTUBE_PAGE, DISCORD_PAGE)
+
+    /** The ordinary kind whose names stand for the same site as page kind [page]. */
+    fun parentOf(page: Kind): Kind = if (page === YOUTUBE_PAGE) YOUTUBE else DISCORD
 
     /** Everything, in the order of the report. */
     val ALL = listOf(YOUTUBE, YTIMG, GOOGLEVIDEO, DISCORD, DISCORD_CDN, INSTAGRAM, X, RUTRACKER)
@@ -56,5 +71,7 @@ object TestSites {
     /** One name per kind, the next one of each. */
     fun pick(kinds: List<Kind>): List<Pair<Kind, String>> = kinds.map { it to it.next() }
 
-    fun kindOf(host: String): Kind? = ALL.firstOrNull { host in it.names }
+    fun targets(picks: List<Pair<Kind, String>>): List<Probe.Target> = picks.map { Probe.Target(it.second, it.first.page) }
+
+    fun kindOf(host: String): Kind? = (ALL + PAGES).firstOrNull { host in it.names }
 }
