@@ -46,6 +46,11 @@ data class ByedpiOptions(
     val virtualDns: String? = null,
     /** Seconds without an acknowledgement from the server after which a connection counts as blocked. */
     val tcpTimeoutSec: Int = 5,
+    /**
+     * False: no site gets any desync (every site component is switched off); byedpi then only
+     * passes traffic through, serves the virtual DNS and hands Telegram to the bridge.
+     */
+    val desync: Boolean = true,
 )
 
 const val SCOPE_LIST = "list"
@@ -86,12 +91,12 @@ object ByedpiConfig {
             // (hosts are not checked there), so a protocol-less group would swallow all UDP.
             a += listOf("--proto", "tls,http", "--hosts", o.excludeFile)
         }
-        if (o.quicFake) {
+        if (o.quicFake && o.desync) {
             group()
             a += listOf("--proto", "udp", "--pf", "443", "--udp-fake", "6")
             if (o.quicFakeFile != null) a += listOf("--fake-data", o.quicFakeFile)
         }
-        if (o.discordVoice) {
+        if (o.discordVoice && o.desync) {
             for (range in listOf("19294-19344", "50000-50100")) {
                 group()
                 a += listOf("--proto", "udp", "--pf", range, "--udp-fake", "6")
@@ -99,7 +104,11 @@ object ByedpiConfig {
             }
         }
 
-        val tcpGroups: List<List<String>> = if (o.customTcpArgs != null) listOf(o.customTcpArgs) else o.chain.map { it.args }
+        val tcpGroups: List<List<String>> = when {
+            !o.desync -> emptyList()
+            o.customTcpArgs != null -> listOf(o.customTcpArgs)
+            else -> o.chain.map { it.args }
+        }
         // How byedpi walks the groups: a connection takes the first unconditional group whose
         // filters match; when blocking is detected, only *conditional* (--auto) groups after it
         // are tried. So every unconditional group is followed directly by its own fallbacks.

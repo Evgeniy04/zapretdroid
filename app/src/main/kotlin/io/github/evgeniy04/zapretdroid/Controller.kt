@@ -21,7 +21,14 @@ import java.util.concurrent.CopyOnWriteArraySet
  * Another app's VPN is never disconnected unless the user explicitly chose that.
  */
 object Controller {
-    enum class State { OFF, STARTING, RUNNING, PAUSED_OTHER_VPN, REVOKED, NEED_CONSENT, ERROR }
+    enum class State {
+        OFF, STARTING, RUNNING, PAUSED_OTHER_VPN, REVOKED, NEED_CONSENT, ERROR,
+        /**
+         * Switched on, and nothing that is switched on needs the VPN interface (only Telegram
+         * through the local proxy, or no component at all): no tunnel is started.
+         */
+        NO_TUNNEL,
+    }
 
     private const val MSG_PAUSED = "Обход продолжит работу, когда другой VPN отключится"
     private const val MSG_PAUSED_HIDDEN = "На устройстве работает VPN, который этому приложению не виден. Обход включится, " +
@@ -62,6 +69,17 @@ object Controller {
         app = ctx.applicationContext
         prefs = Prefs(app)
         if (prefs.enabled) main.post { startGuard() }
+    }
+
+    /**
+     * The set of components changed in the settings: the local Telegram proxy is started or
+     * stopped, and the VPN interface is taken down or brought up if it is no longer / now needed.
+     */
+    fun onComponentsChanged() = ui {
+        io.github.evgeniy04.zapretdroid.engine.TgProxy.sync(app)
+        if (!prefs.enabled) return@ui
+        if (state == State.NO_TUNNEL && Components.needsTunnel(prefs)) setState(State.OFF)
+        evaluate()
     }
 
     fun addListener(l: () -> Unit) = listeners.add(l)
@@ -140,6 +158,7 @@ object Controller {
         errorRetries = 0
         if (state == State.REVOKED || state == State.ERROR) setState(State.OFF)
         startGuard()
+        io.github.evgeniy04.zapretdroid.engine.TgProxy.sync(app)
         evaluate()
     }
 
@@ -154,6 +173,7 @@ object Controller {
         main.removeCallbacks(startTimeout)
         main.removeCallbacks(stableRunnable)
         stopVpn()
+        io.github.evgeniy04.zapretdroid.engine.TgProxy.stop()
         setState(State.OFF, reason)
         runCatching { app.stopService(Intent(app, GuardService::class.java)) }
         if (reason.isNotEmpty()) AppLog.i("ctl", "выключено: $reason")
@@ -177,9 +197,25 @@ object Controller {
     }
 
     /** Decides what to do now. */
-    fun evaluate() = ui {
+    fun evaluate(): Unit = ui {
         main.removeCallbacks(pollRunnable)
         if (!prefs.enabled) { if (state != State.OFF) setState(State.OFF); return@ui }
+        if (!Components.needsTunnel(prefs)) {
+            // Nothing that is switched on needs the VPN interface. A tunnel that is up or coming
+            // up is taken down (its "stopped" report brings us back here); no VPN consent is
+            // asked for and no other VPN is waited for.
+            main.removeCallbacks(retryRunnable)
+            if (vpnUp || engine != null || state == State.STARTING || ZapretVpnService.holdsTun || ZapretVpnService.tunnelUp) {
+                stopVpn()
+                poll(1_000)
+                return@ui
+            }
+            revokedAt = 0
+            takeOverOnce = false
+            if (prefs.revokedHold) prefs.revokedHold = false
+            setState(State.NO_TUNNEL)
+            return@ui
+        }
         if (vpnUp) { if (state != State.RUNNING) setState(State.RUNNING); return@ui }
         if (state == State.STARTING) return@ui
         if (ZapretVpnService.holdsTun) {
@@ -337,6 +373,7 @@ object Controller {
         deadHandled = null
         clearSince = 0
         if (!prefs.enabled) { stopVpn(); return@ui } // switched off while starting
+        if (!Components.needsTunnel(prefs)) { evaluate(); return@ui } // the components changed while starting
         // The count of failed starts is forgotten only when this start proves stable: an engine
         // that comes up and dies again a moment later must not be retried at full speed forever.
         main.removeCallbacks(stableRunnable)
@@ -351,7 +388,7 @@ object Controller {
 
     private val stableRunnable: Runnable = Runnable { if (vpnUp) { errorRetries = 0; engineDeaths = 0 } }
 
-    fun onVpnFailed(msg: String) = ui {
+    fun onVpnFailed(msg: String): Unit = ui {
         vpnUp = false
         engine = null
         deadEarly = null
@@ -359,6 +396,8 @@ object Controller {
         main.removeCallbacks(startTimeout)
         main.removeCallbacks(stableRunnable)
         if (!prefs.enabled) { setState(State.OFF); return@ui }
+        // The tunnel is not wanted any more (the components were changed meanwhile): no error, no retry.
+        if (!Components.needsTunnel(prefs)) { setState(State.OFF); evaluate(); return@ui }
         setState(State.ERROR, msg)
         // Keep trying on our own: quickly at first, then every five minutes.
         if (errorRetries < 20) errorRetries++
@@ -379,8 +418,9 @@ object Controller {
         main.removeCallbacks(startTimeout)
         main.removeCallbacks(stableRunnable)
         if (state == State.RUNNING || state == State.STARTING) setState(State.OFF)
-        // After an error the retry timer decides when to try again.
-        if (prefs.enabled && state != State.ERROR) evaluate()
+        // After an error the retry timer decides when to try again - unless no tunnel is wanted
+        // any more: then there is no retry timer, and nobody else would leave the error state.
+        if (prefs.enabled && (state != State.ERROR || !Components.needsTunnel(prefs))) evaluate()
     }
 
     /** System revoked our VPN: almost always another VPN app took over. */

@@ -147,6 +147,20 @@ class CoreTest {
         assertTrue("--rst" !in ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, emptyList())))
     }
 
+    @Test fun byedpiWithoutSites() {
+        // every group of sites is switched off: no desync of any kind, Telegram and DNS stay
+        val args = ByedpiConfig.build(
+            ByedpiOptions(
+                1080, "/h.txt", "/x.txt", Strategies.defaultChain.map { Strategies.byId(it)!! }, 1443, "/tg.txt",
+                customTcpArgs = listOf("--split", "1"), scope = "smart", virtualDns = "198.18.0.53", desync = false,
+            )
+        )
+        assertTrue(args.containsAll(listOf("--connect-to", "socks5://127.0.0.1:1443", "--rst")))
+        assertTrue("/h.txt" !in args && "--udp-fake" !in args && "--cache-ttl" !in args && "--split" !in args)
+        // the exceptions stay harmless, and the last group is the plain one
+        assertEquals("none", args[args.lastIndexOf("--auto") + 1])
+    }
+
     @Test fun byedpiSmartScope() {
         val chain = Strategies.defaultChain.map { Strategies.byId(it)!! }
         fun build(scope: String) = ByedpiConfig.build(ByedpiOptions(1080, "/h.txt", null, chain, scope = scope))

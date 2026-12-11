@@ -321,6 +321,8 @@ class DiagActivity : Activity() {
             }
             line("Другой VPN: $kind")
         }
+        line("Компоненты: YouTube ${yn(prefs.sitesYoutube)}, Discord ${yn(prefs.sitesDiscord)}, другие сайты ${yn(prefs.sitesOther)}, " +
+            "Telegram в VPN-подключении ${yn(prefs.tgEnabled)}, Telegram через прокси ${yn(prefs.mtprotoEnabled)}")
         line("Стратегия: ${EngineFiles.describe(prefs)}; приложения: ${prefs.appMode}; охват: ${prefs.scope}")
         line("DoH: ${yn(prefs.dohEnabled)}, запасной обычный DNS: ${yn(prefs.dnsPlainFallback)}; Telegram: ${yn(prefs.tgEnabled)}, " +
             "резерв CF: ${yn(prefs.cfProxy)}, порт 80: ${yn(prefs.cfAllowPlain)}; QUIC: ${yn(prefs.quicFake)}; IPv6: ${prefs.ipv6Mode}")
@@ -339,7 +341,8 @@ class DiagActivity : Activity() {
         line("== Движок ==")
         val engine = Controller.engine
         if (engine == null) {
-            line("[-] обход не запущен — включите его и повторите проверку")
+            line(if (Controller.state == Controller.State.NO_TUNNEL) "[ ] VPN-подключение не используется: ни один включённый компонент в нём не нуждается"
+                else "[-] обход не запущен — включите его и повторите проверку")
         } else {
             val by = engine.byedpi
             line("${if (by?.isAlive == true) "[+]" else "[-]"} byedpi: процесс ${if (by?.isAlive == true) "работает" else "не работает"}, " +
@@ -371,12 +374,13 @@ class DiagActivity : Activity() {
         val port = if (Controller.vpnUp) now?.socksPort ?: 0 else 0
         if (port <= 0 || now == null) line("[-] обход не запущен")
         else {
-            // With "only the listed sites" the engine leaves every other site alone by design:
-            // such sites are not part of this check.
-            val listOnly = prefs.scope == io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
-            val kinds = if (listOnly) TestSites.ALL.filter { it !in TestSites.UNLISTED } else TestSites.ALL
-            if (listOnly) line("(${TestSites.UNLISTED.joinToString(", ") { it.id }} не проверяются: в настройках выбран охват «только сайты из списков»)")
-            val failed = throughEngine(now, port, TestSites.pick(kinds))
+            // A group of sites that is switched off, and with "only the listed sites" every
+            // site outside the lists, is left alone by the engine by design: such sites are not
+            // part of this check.
+            val kinds = io.github.evgeniy04.zapretdroid.Components.kinds(prefs)
+            val skipped = TestSites.ALL.filter { it !in kinds }
+            if (skipped.isNotEmpty()) line("(${skipped.joinToString(", ") { it.id }} не проверяются: выключены в настройках или вне списков при охвате «только сайты из списков»)")
+            val failed = if (kinds.isEmpty()) emptyList() else throughEngine(now, port, TestSites.pick(kinds))
             // What did not open: is it the strategy or the running engine? The same sites through
             // a separate byedpi that knows only the first strategy and remembers nothing.
             val first = if (EngineFiles.customArgs(prefs) == null) EngineFiles.chain(prefs).firstOrNull() else null
@@ -415,7 +419,9 @@ class DiagActivity : Activity() {
                 doh?.lookup(h)?.firstOrNull()
                     ?: if (doh == null && plainAllowed) runCatching { InetAddress.getAllByName(h).firstOrNull { it is java.net.Inet4Address } }.getOrNull() else null
             }
-            for (h in listOf("www.youtube.com", "discord.com")) line("    $h: " + io.github.evgeniy04.zapretdroid.engine.Lab.fetch(h, dPort, resolve))
+            val pages = listOfNotNull("www.youtube.com".takeIf { prefs.sitesYoutube }, "discord.com".takeIf { prefs.sitesDiscord })
+            if (pages.isEmpty()) line("(проверять нечего: YouTube и Discord выключены в настройках)")
+            for (h in pages) line("    $h: " + io.github.evgeniy04.zapretdroid.engine.Lab.fetch(h, dPort, resolve))
         }
 
         // ---- kind of network ----
@@ -481,6 +487,20 @@ class DiagActivity : Activity() {
             }
         }
 
+        // ---- Telegram through the local proxy ----
+        if (prefs.mtprotoEnabled) {
+            val tp = io.github.evgeniy04.zapretdroid.engine.TgProxy
+            val pb = tp.bridge
+            line("${if (tp.isRunning) "[+]" else "[-]"} прокси для Telegram: " + when {
+                tp.isRunning && pb != null -> "работает на порту ${tp.port}; подключений ${pb.connectionsTotal.get()}, WebSocket ${pb.connectionsWs.get()}, " +
+                    "резерв ${pb.connectionsFallback.get()}, ↑ ${human(pb.bytesUp.get())} ↓ ${human(pb.bytesDown.get())}"
+                else -> "не запущен" + (tp.error?.let { " ($it)" } ?: if (prefs.enabled) "" else " (приложение выключено)")
+            })
+            if (tp.isRunning && pb != null && pb.connectionsTotal.get() == 0L)
+                line("    с последнего запуска прокси к нему никто не подключался" +
+                    if (prefs.tgProxyLinked) "" else ": Telegram нужно один раз подключить к нему кнопкой в настройках")
+        }
+
         // ---- blocked services ----
         line()
         line("== Сайты без обхода ==")
@@ -508,7 +528,9 @@ class DiagActivity : Activity() {
         if (laterPort <= 0) line("[-] обход не запущен")
         else {
             if (later !== engine) line("(движок за время проверки был запущен заново)")
-            throughEngine(later!!, laterPort, plainPicks.filter { it.first in TestSites.QUICK }, sameNames = true)
+            val again = io.github.evgeniy04.zapretdroid.Components.quickKinds(prefs)
+            if (again.isEmpty()) line("(проверять нечего: YouTube и Discord выключены в настройках)")
+            else throughEngine(later!!, laterPort, plainPicks.filter { it.first in again }, sameNames = true)
         }
 
         // ---- log ----

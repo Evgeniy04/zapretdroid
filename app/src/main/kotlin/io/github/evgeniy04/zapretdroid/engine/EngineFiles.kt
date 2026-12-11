@@ -1,6 +1,7 @@
 package io.github.evgeniy04.zapretdroid.engine
 
 import android.content.Context
+import io.github.evgeniy04.zapretdroid.Components
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.HostLists
@@ -30,14 +31,26 @@ class EngineFiles(private val ctx: Context) {
         // temporary files a killed process left behind
         val old = System.currentTimeMillis() - 600_000
         dir.listFiles()?.forEach { if (it.name.endsWith(".tmp") && it.lastModified() < old) it.delete() }
+        // The upstream lists, split into the groups the user switches separately: Discord
+        // (wherever its domains stand), YouTube (the rest of the Google list), everything else.
+        val general = HostLists.parse(listText("list-general.txt"))
+        val google = HostLists.parse(listText("list-google.txt"))
+        val discord = (general + google).filter { Components.isDiscord(it) }
+        val youtube = google.filter { !Components.isDiscord(it) }
+        val other = general.filter { !Components.isDiscord(it) }
+        val own = HostLists.parse(prefs.userHosts)
         val desync = LinkedHashSet<String>()
-        desync += HostLists.parse(listText("list-general.txt"))
-        desync += HostLists.parse(listText("list-google.txt"))
-        desync += HostLists.parse(prefs.userHosts)
+        if (prefs.sitesDiscord) desync += discord
+        if (prefs.sitesYoutube) desync += youtube
+        if (prefs.sitesOther) { desync += other; desync += own }
         val excl = LinkedHashSet<String>()
         excl += HostLists.parse(listText("list-exclude.txt"))
         excl += HostLists.parse(prefs.userExclude)
-        excl.removeAll(HostLists.parse(prefs.userHosts).toSet())
+        if (prefs.sitesOther) excl.removeAll(own.toSet())
+        // A group that is switched off is not merely left out: with "any blocked site" the engine
+        // would notice the blocking and take the site up on its own. It is named as an exception.
+        if (!prefs.sitesDiscord) excl += discord
+        if (!prefs.sitesYoutube) excl += youtube
         write(hosts, desync.joinToString("\n", postfix = "\n"))
         write(exclude, excl.joinToString("\n", postfix = "\n"))
         write(tgIpset, TelegramNet.RANGES.joinToString("\n", postfix = "\n"))

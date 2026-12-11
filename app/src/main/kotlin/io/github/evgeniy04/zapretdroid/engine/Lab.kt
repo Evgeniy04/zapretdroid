@@ -321,7 +321,10 @@ object Lab {
         val port = if (Controller.vpnUp) e?.socksPort ?: 0 else 0
         if (port > 0) {
             say("  Через обход:")
-            for (h in listOf("www.youtube.com", "discord.com")) say("    $h: " + fetch(h, port, names::get))
+            // Only the groups of sites the engine is told to handle.
+            val pages = listOfNotNull("www.youtube.com".takeIf { prefs.sitesYoutube }, "discord.com".takeIf { prefs.sitesDiscord })
+            if (pages.isEmpty()) say("    YouTube и Discord выключены в настройках")
+            for (h in pages) say("    $h: " + fetch(h, port, names::get))
         } else say("  Через обход: обход выключен")
 
         // ---- 7. are the test names blocked alike ----

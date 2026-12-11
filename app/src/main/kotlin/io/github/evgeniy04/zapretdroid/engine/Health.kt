@@ -21,6 +21,8 @@ object Health {
     @Volatile var busy: String? = null; private set
 
     val sitesFine: Boolean get() = sitesOk >= 0 && sitesOk * 3 >= sitesTotal * 2
+    /** Checked, but there was nothing to measure on: only "other sites" is on, and they have no test site. */
+    val sitesUnmeasured: Boolean get() = sitesOk >= 0 && sitesTotal == 0
     /** Something is known to be wrong: check again sooner than usual. */
     val problem: Boolean get() = net == Net.WHITELIST || net == Net.NO_INTERNET || (sitesOk >= 0 && !sitesFine)
 

@@ -74,10 +74,10 @@ object StrategyTester {
             val files = EngineFiles(ctx)
             files.prepare(prefs)
             progress("Подбираю способ обхода: подготовка…")
-            // With "listed sites only" the engine never touches the other sites: they must not
-            // decide which strategy is chosen.
-            val kindsAll = if (prefs.scope == io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST)
-                TestSites.ALL.filter { it !in TestSites.UNLISTED } else TestSites.ALL
+            // Only what the engine is supposed to open with the current settings: a group of
+            // sites that is switched off, or sites outside the lists with "listed sites only",
+            // must not decide which strategy is chosen.
+            val kindsAll = io.github.evgeniy04.zapretdroid.Components.kinds(prefs)
             val baseline = runOne(ctx, files, null, resolved(kindsAll, names), names)
             lastMeasured = baseline.tried.isNotEmpty()
             val current = EngineFiles.chain(prefs).map { it.id }
@@ -94,8 +94,9 @@ object StrategyTester {
             // the strategy in use may be what breaks a site here, and one that breaks nothing
             // is found at once.
             val need = kindsAll.filter { it.id in baseline.tried && it.id !in baseline.ok }
-            val quickKinds = if (need.isEmpty()) TestSites.QUICK
-                else (TestSites.QUICK.filter { it in need } + need.filter { it !in TestSites.QUICK }).take(3)
+            val usual = io.github.evgeniy04.zapretdroid.Components.quickKinds(prefs).ifEmpty { kindsAll.take(3) }
+            val quickKinds = if (need.isEmpty()) usual
+                else (usual.filter { it in need } + need.filter { it !in usual }).take(3)
             val restKinds = kindsAll.filter { it !in quickKinds }
 
             // Step 1. The strategies in use go first: if they still work, the search ends at once.
@@ -305,8 +306,7 @@ object StrategyTester {
      * Quick health check through the running engine: one site of each of three kinds.
      * Returns (ok, total).
      */
-    fun quickCheck(e: Engine): Pair<Int, Int> {
-        val kinds = TestSites.QUICK
+    fun quickCheck(e: Engine, kinds: List<TestSites.Kind>): Pair<Int, Int> {
         val port = e.socksPort
         if (port <= 0) return 0 to kinds.size
         val doh = e.doh

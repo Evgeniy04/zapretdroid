@@ -7,7 +7,6 @@ import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiConfig
 import io.github.evgeniy04.zapretdroid.core.dpi.ByedpiOptions
 import io.github.evgeniy04.zapretdroid.core.tg.CfProxy
-import io.github.evgeniy04.zapretdroid.core.tg.MtProtoProxyServer
 import io.github.evgeniy04.zapretdroid.core.tg.TgBridge
 import io.github.evgeniy04.zapretdroid.core.tg.TgConfig
 import io.github.evgeniy04.zapretdroid.core.tg.TgSocksServer
@@ -21,10 +20,11 @@ class Engine(private val ctx: Context) {
     val files = EngineFiles(ctx)
     var bridge: TgBridge? = null; private set
     private var tgSocks: TgSocksServer? = null
-    var mtproto: MtProtoProxyServer? = null; private set
     @Volatile var byedpi: ByedpiProcess? = null; private set
     val socksPort: Int get() = byedpi?.port ?: 0
     @Volatile private var v6Usable = false
+    /** Is any group of sites switched on? Without one byedpi only passes traffic through. */
+    private val sites get() = io.github.evgeniy04.zapretdroid.Components.anySites(prefs)
     /** The network this engine was started on, and when (elapsed realtime). */
     @Volatile private var network: android.net.Network? = null
     @Volatile var startedAt = 0L; private set
@@ -76,19 +76,13 @@ class Engine(private val ctx: Context) {
         v6Usable = computeV6()
         prefs.cfDomains.takeIf { it.size >= 3 }?.let { CfProxy.setDomains(it) }
 
-        if (prefs.tgEnabled || prefs.mtprotoEnabled) {
+        // Telegram inside the VPN interface. The local proxy for Telegram is not part of the
+        // engine: it has to live on while the VPN interface is down (see TgProxy).
+        if (prefs.tgEnabled) {
             val b = TgBridge(tgConfig())
             bridge = b
-            if (prefs.tgEnabled) {
-                tgSocks = runCatching { TgSocksServer(b).also { it.acceptFilter = ownUidOnly; it.start() } }
-                    .onFailure { AppLog.e("engine", "не удалось запустить мост Telegram") }.getOrNull()
-            }
-            if (prefs.mtprotoEnabled) {
-                val secret = MtProtoProxyServer.parseSecret(prefs.mtprotoSecret)
-                if (secret == null) AppLog.e("engine", "секрет MTProto-прокси повреждён — локальный прокси не запущен")
-                else mtproto = runCatching { MtProtoProxyServer(b, prefs.mtprotoPort, secret).also { it.start() } }
-                    .onFailure { AppLog.e("engine", "порт MTProto-прокси ${prefs.mtprotoPort} занят") }.getOrNull()
-            }
+            tgSocks = runCatching { TgSocksServer(b).also { it.acceptFilter = ownUidOnly; it.start() } }
+                .onFailure { AppLog.e("engine", "не удалось запустить мост Telegram") }.getOrNull()
             b.pool.warmup()
         }
 
@@ -104,9 +98,8 @@ class Engine(private val ctx: Context) {
         }
         // The app's own name lookups (Cloudflare fallback domains for Telegram) use the same
         // encrypted resolver instead of the network's DNS.
-        val resolverDoh = doh
-        io.github.evgeniy04.zapretdroid.core.net.Net.resolver =
-            if (resolverDoh != null) { host -> resolverDoh.lookup(host).firstOrNull() } else null
+        // (Encrypted DNS that failed to start, with the plain fallback allowed: the system resolver is that fallback.)
+        OwnDns.engineStarted(doh, prefs.dohEnabled && (doh != null || !prefs.dnsPlainFallback))
         val dohPort = doh?.port
         val port = ByedpiProcess.freePort()
         val p = ByedpiProcess(ctx, port, { buildArgs(port) }, env = {
@@ -121,7 +114,8 @@ class Engine(private val ctx: Context) {
             stop()
             return false
         }
-        AppLog.i("engine", "запущено: ${EngineFiles.describe(prefs)}")
+        AppLog.i("engine", if (sites) "запущено: ${EngineFiles.describe(prefs)}; сайты: ${io.github.evgeniy04.zapretdroid.Components.siteNames(prefs)}"
+            else "запущено без обхода для сайтов (все группы сайтов выключены)")
         return true
     }
 
@@ -130,15 +124,17 @@ class Engine(private val ctx: Context) {
             listenPort = port,
             hostsFile = files.hosts.absolutePath,
             excludeFile = if (files.hasExclude()) files.exclude.absolutePath else null,
-            chain = EngineFiles.chain(prefs),
+            chain = if (sites) EngineFiles.chain(prefs) else emptyList(),
+            desync = sites,
             tgSocksPort = tgSocks?.port,
             tgIpsetFile = if (tgSocks != null) files.tgIpset.absolutePath else null,
-            quicFake = prefs.quicFake,
+            // QUIC is what YouTube and other Google services speak; Discord does not use it.
+            quicFake = prefs.quicFake && (prefs.sitesYoutube || prefs.sitesOther),
             quicFakeFile = files.quic.absolutePath.takeIf { files.quic.exists() },
-            discordVoice = prefs.discordVoice,
+            discordVoice = prefs.discordVoice && prefs.sitesDiscord,
             stunFakeFile = files.stun.absolutePath.takeIf { files.stun.exists() },
             customTcpArgs = EngineFiles.customArgs(prefs),
-            scope = prefs.scope,
+            scope = io.github.evgeniy04.zapretdroid.Components.scope(prefs),
             ipv4Only = !v6Usable,
             virtualDns = if (doh != null) io.github.evgeniy04.zapretdroid.core.net.DohServer.VIRTUAL_DNS else null,
         )
@@ -188,10 +184,9 @@ class Engine(private val ctx: Context) {
         byedpi?.stop(); byedpi = null
         // Fail closed: a bridge thread that is still winding down must not fall back to the
         // system resolver for the fallback domain names.
-        if (doh != null) io.github.evgeniy04.zapretdroid.core.net.Net.resolver = { null }
+        OwnDns.engineStopped(prefs.dohEnabled)
         doh?.stop(); doh = null
         tgSocks?.stop(); tgSocks = null
-        mtproto?.stop(); mtproto = null
         bridge?.shutdown(); bridge = null
     }
 

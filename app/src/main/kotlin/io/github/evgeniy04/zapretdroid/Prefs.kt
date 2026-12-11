@@ -41,6 +41,16 @@ class Prefs(ctx: Context) {
     fun lastAutoTestAt(netKey: String) = p.getLong("autoTest_$netKey", 0)
     fun setLastAutoTestAt(netKey: String, t: Long) = put { putLong("autoTest_$netKey", t) }
 
+    /**
+     * Components: which kinds of sites get the bypass. "Other" = the rest of the lists, the
+     * user's own sites and sites found blocked on the fly (see [scope]).
+     */
+    var sitesYoutube: Boolean get() = b("sitesYoutube", true); set(v) = put { putBoolean("sitesYoutube", v) }
+    var sitesDiscord: Boolean get() = b("sitesDiscord", true); set(v) = put { putBoolean("sitesDiscord", v) }
+    var sitesOther: Boolean get() = b("sitesOther", true); set(v) = put { putBoolean("sitesOther", v) }
+    /** The user said the "allow background work" notice is not needed (some phones report the permission wrongly). */
+    var batteryNoticeOff: Boolean get() = b("batteryNoticeOff", false); set(v) = put { putBoolean("batteryNoticeOff", v) }
+
     var quicFake: Boolean get() = b("quicFake", true); set(v) = put { putBoolean("quicFake", v) }
     var discordVoice: Boolean get() = b("discordVoice", true); set(v) = put { putBoolean("discordVoice", v) }
     /**
@@ -69,12 +79,19 @@ class Prefs(ctx: Context) {
      */
     var ipv6Mode: String get() = s("ipv6v2", "off"); set(v) = put { putString("ipv6v2", v) }
 
+    /** Telegram is picked up inside the VPN interface, with nothing to set up in Telegram itself. */
     var tgEnabled: Boolean get() = b("tgEnabled", true); set(v) = put { putBoolean("tgEnabled", v) }
     var tgDcRedirects: String get() = s("tgDc", DEFAULT_DC); set(v) = put { putString("tgDc", v) }
     var cfProxy: Boolean get() = b("cfProxy", true); set(v) = put { putBoolean("cfProxy", v) }
     /** The Cloudflare fallback may use plain WebSocket (port 80) when TLS does not get through. */
     var cfAllowPlain: Boolean get() = b("cfAllowPlain", true); set(v) = put { putBoolean("cfAllowPlain", v) }
+    /**
+     * Telegram through the built-in local proxy (127.0.0.1): it does not need the VPN interface,
+     * so it keeps working while another app's VPN is on. Telegram has to be pointed at it once.
+     */
     var mtprotoEnabled: Boolean get() = b("mtproto", false); set(v) = put { putBoolean("mtproto", v) }
+    /** Telegram has connected to the local proxy at least once: no need to ask the user to link it. */
+    var tgProxyLinked: Boolean get() = b("tgProxyLinked", false); set(v) = put { putBoolean("tgProxyLinked", v) }
     var mtprotoPort: Int get() = p.getInt("mtprotoPort", 1443); set(v) = put { putInt("mtprotoPort", v) }
     val mtprotoSecret: String
         get() {

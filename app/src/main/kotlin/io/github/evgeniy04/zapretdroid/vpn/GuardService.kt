@@ -66,6 +66,8 @@ class GuardService : Service() {
         cm = getSystemService(ConnectivityManager::class.java)!!
         goForeground()
         Controller.addListener(listener)
+        // The local Telegram proxy lives as long as this service: it does not depend on the tunnel.
+        io.github.evgeniy04.zapretdroid.engine.TgProxy.sync(this)
         registerCallbacks()
         handler.postDelayed(healthTick, HEALTH_INTERVAL)
         handler.postDelayed(listsTick, 60_000)
@@ -78,6 +80,9 @@ class GuardService : Service() {
         override fun run() {
             handler.removeCallbacks(this)
             handler.postDelayed(this, WATCHDOG_INTERVAL)
+            // Does nothing when the proxy already matches the settings; starts it again if its
+            // port was busy a moment ago.
+            io.github.evgeniy04.zapretdroid.engine.TgProxy.sync(this@GuardService)
             if (!Controller.vpnUp) { bad = 0; return }
             if (ZapretVpnService.reloading) {
                 bad = 0
@@ -175,6 +180,7 @@ class GuardService : Service() {
 
     private val netChanged = Runnable {
         Controller.onNetworkChanged()
+        io.github.evgeniy04.zapretdroid.engine.TgProxy.onNetworkChanged()
         handler.removeCallbacks(healthTick)
         handler.postDelayed(healthTick, 20_000)
     }
@@ -236,18 +242,29 @@ class GuardService : Service() {
 
     private fun buildNotification(): Notification {
         val st = Controller.state
+        val proxyUp = io.github.evgeniy04.zapretdroid.engine.TgProxy.isRunning
         val (title, text) = when (st) {
             State.RUNNING -> when (Health.net) {
                 Health.Net.WHITELIST -> "Оператор ограничил интернет" to "Сейчас открываются только разрешённые сайты — обход здесь бессилен"
                 Health.Net.NO_INTERNET -> "Нет интернета" to "Обход включится, когда появится связь"
                 else -> when {
+                    !io.github.evgeniy04.zapretdroid.Components.anySites(prefs) ->
+                        "Работает: только Telegram" to "Обход для сайтов выключен в настройках"
                     Health.sitesOk < 0 -> "Обход включён" to (Health.busy ?: "Проверяю, как он работает в этой сети…")
+                    Health.sitesUnmeasured -> "Обход включён" to (Health.busy ?: "Для остальных заблокированных сайтов")
                     Health.sitesFine -> "Обход работает" to (Health.busy ?: "Заблокированные сайты открываются")
                     else -> "Обход работает не полностью" to (Health.busy ?: "Часть заблокированных сайтов в этой сети не открывается")
                 }
             }
             State.STARTING -> "Запуск…" to ""
-            State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to "Включится сам, когда другой VPN отключится"
+            State.PAUSED_OTHER_VPN -> "Пауза: активен другой VPN" to
+                (if (proxyUp) "Telegram работает через прокси. Обход для сайтов включится, когда другой VPN отключится"
+                else "Включится сам, когда другой VPN отключится")
+            State.NO_TUNNEL -> when {
+                proxyUp -> "Telegram работает через прокси" to "Обход для сайтов выключен в настройках"
+                prefs.mtprotoEnabled -> "Прокси для Telegram не запущен" to (io.github.evgeniy04.zapretdroid.engine.TgProxy.error ?: "Запускается…")
+                else -> "Все компоненты выключены" to "Включите нужные в настройках"
+            }
             State.REVOKED -> "Отключено системой" to "Нажмите «Возобновить», чтобы включить обход снова"
             State.NEED_CONSENT -> "Нужно подтверждение" to "Нажмите, чтобы разрешить VPN-подключение"
             State.ERROR -> "Ошибка" to Controller.detail

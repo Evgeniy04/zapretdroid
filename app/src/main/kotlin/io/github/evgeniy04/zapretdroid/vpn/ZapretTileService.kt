@@ -55,6 +55,12 @@ class ZapretTileService : TileService() {
                 Controller.State.REVOKED -> "отключено системой"
                 Controller.State.NEED_CONSENT -> "нужно разрешение"
                 Controller.State.ERROR -> "ошибка"
+                Controller.State.NO_TUNNEL -> when {
+                    io.github.evgeniy04.zapretdroid.engine.TgProxy.isRunning -> "Telegram"
+                    !Controller.prefs.mtprotoEnabled -> "нет компонентов"
+                    io.github.evgeniy04.zapretdroid.engine.TgProxy.error != null -> "ошибка"
+                    else -> "запуск"
+                }
                 else -> if (on) "запуск" else "выкл"
             }
         }

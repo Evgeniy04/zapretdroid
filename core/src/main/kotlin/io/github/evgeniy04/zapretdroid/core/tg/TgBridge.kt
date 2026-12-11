@@ -29,6 +29,8 @@ class TgBridge(@Volatile var config: TgConfig) {
     val pool = WsPool(config)
 
     val connectionsTotal = AtomicLong()
+    /** Connections to the local proxy that knew its secret: a Telegram that was pointed at it. */
+    val proxyClients = AtomicLong()
     val connectionsWs = AtomicLong()
     val connectionsFallback = AtomicLong()
     val connectionsPassthrough = AtomicLong()
@@ -235,6 +237,7 @@ class TgBridge(@Volatile var config: TgConfig) {
                 Log.w(TAG, "proxy: bad handshake (wrong secret?)")
                 return
             }
+            proxyClients.incrementAndGet()
             var dc = kotlin.math.abs(hs.dcIdx)
             var test = false
             if (dc >= 10000) { test = true; dc -= 10000 }

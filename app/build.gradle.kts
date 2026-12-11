@@ -7,8 +7,8 @@ plugins {
 }
 
 val ndkVer = "27.2.12479018"
-val appVersionName = "1.2.0"
-val appVersionCode = 5
+val appVersionName = "1.3.0"
+val appVersionCode = 6
 
 /** ABI -> clang target triple (API level appended later). */
 val byedpiAbis = mapOf(

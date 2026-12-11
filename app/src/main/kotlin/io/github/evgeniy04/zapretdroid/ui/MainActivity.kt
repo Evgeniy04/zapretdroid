@@ -20,11 +20,13 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import io.github.evgeniy04.zapretdroid.Components
 import io.github.evgeniy04.zapretdroid.Controller
 import io.github.evgeniy04.zapretdroid.Controller.State
 import io.github.evgeniy04.zapretdroid.Prefs
 import io.github.evgeniy04.zapretdroid.engine.Care
 import io.github.evgeniy04.zapretdroid.engine.Health
+import io.github.evgeniy04.zapretdroid.engine.TgProxy
 import io.github.evgeniy04.zapretdroid.safely
 import io.github.evgeniy04.zapretdroid.vpn.NetUtil
 
@@ -185,9 +187,29 @@ class MainActivity : Activity() {
                 title = "Нет интернета"; color = pal.amber
                 text = "Обход заработает сам, когда появится связь"
             }
+            st == State.RUNNING && !Components.anySites(prefs) -> {
+                title = "Работает: только Telegram"; color = pal.green; mode = PowerButton.MODE_BREATHE
+                text = "Обход для сайтов выключен в настройках"
+            }
+            st == State.NO_TUNNEL && TgProxy.isRunning -> {
+                title = "Telegram работает"; color = pal.green; mode = PowerButton.MODE_BREATHE
+                text = "Через встроенный прокси, без VPN-подключения. Обход для сайтов выключен в настройках"
+            }
+            st == State.NO_TUNNEL && prefs.mtprotoEnabled -> {
+                title = "Прокси для Telegram не запущен"; color = pal.amber
+                text = TgProxy.error?.let { "Причина: $it" } ?: "Запускается…"
+            }
+            st == State.NO_TUNNEL -> {
+                title = "Все компоненты выключены"; color = pal.grey
+                text = "Включите нужные в настройках"
+            }
             st == State.RUNNING && Health.sitesOk < 0 -> {
                 title = "Обход включён"; color = pal.green; mode = PowerButton.MODE_BREATHE
                 text = "Проверяю, как он работает в этой сети…"
+            }
+            st == State.RUNNING && Health.sitesUnmeasured -> {
+                title = "Обход включён"; color = pal.green; mode = PowerButton.MODE_BREATHE
+                text = "Для остальных заблокированных сайтов. Проверить их само приложение не может: откройте нужный сайт"
             }
             st == State.RUNNING && !Health.sitesFine -> {
                 title = "Работает не полностью"; color = pal.amber
@@ -204,7 +226,8 @@ class MainActivity : Activity() {
             }
             st == State.PAUSED_OTHER_VPN -> {
                 title = "Пауза: включён другой VPN"; color = pal.amber
-                text = Controller.detail.ifEmpty { "Обход включится сам, когда другой VPN отключится" }
+                text = (if (TgProxy.isRunning) "Telegram работает через прокси. " else "") +
+                    Controller.detail.ifEmpty { "Обход включится сам, когда другой VPN отключится" }
             }
             st == State.REVOKED -> {
                 title = "Отключено системой"; color = pal.amber
@@ -246,12 +269,17 @@ class MainActivity : Activity() {
 
     private fun sitesRow(running: Boolean, net: Health.Net): Row {
         val name = "Сайты"
+        val on = Components.siteNames(prefs)
         return when {
-            !running -> Row(pal.grey, name, "YouTube, Discord и другие — после включения")
+            !Components.anySites(prefs) -> Row(pal.grey, name, "Выключены в настройках")
+            !running && Controller.state == State.PAUSED_OTHER_VPN -> Row(pal.amber, name, "$on — когда другой VPN отключится")
+            !running -> Row(pal.grey, name, "$on — после включения")
             net == Health.Net.WHITELIST -> Row(pal.red, name, "Оператор пропускает только разрешённые")
             net == Health.Net.NO_INTERNET -> Row(pal.grey, name, "Нет интернета")
             Health.sitesOk < 0 -> Row(pal.accent, name, "Проверяю…")
-            Health.sitesFine -> Row(pal.green, name, "YouTube, Discord и другие открываются")
+            // Nothing to measure on (only "other sites" is on): the bypass is on, that is all that is known.
+            Health.sitesUnmeasured -> Row(pal.green, name, "Обход включён: $on")
+            Health.sitesFine -> Row(pal.green, name, "Открываются: $on")
             Care.isRunning -> Row(pal.amber, name, "Подбираю способ обхода для этой сети…")
             Health.sitesOk > 0 -> Row(pal.amber, name, "Открываются не все — нажмите «Проверить и починить»")
             else -> Row(pal.red, name, "Не открываются — нажмите «Проверить и починить»")
@@ -261,8 +289,25 @@ class MainActivity : Activity() {
     private fun telegramRow(running: Boolean, net: Health.Net): Row {
         val name = "Telegram"
         val b = Controller.engine?.bridge
+        // Through the local proxy: it does not depend on the VPN interface at all.
+        if (prefs.mtprotoEnabled && prefs.enabled) {
+            val pb = TgProxy.bridge
+            val viaTunnel = running && b != null && b.lastOkAt > 0 && b.lastOkAt >= b.lastDeadAt
+            when {
+                TgProxy.error != null -> return Row(pal.red, name, "Прокси не запущен: ${TgProxy.error}")
+                !TgProxy.isRunning || pb == null -> return Row(pal.accent, name, "Запускаю прокси…")
+                pb.lastOkAt > 0 && pb.lastOkAt >= pb.lastDeadAt ->
+                    return Row(pal.green, name, if (pb.lastRoute == "ws") "Работает через прокси" else "Работает через прокси, запасным путём")
+                viaTunnel -> {} // not through the proxy yet, but it works inside the VPN interface: said below
+                pb.proxyClients.get() == 0L && !prefs.tgProxyLinked ->
+                    return Row(pal.amber, name, "Прокси готов — подключите к нему Telegram (кнопка ниже)")
+                pb.lastDeadAt > 0 -> return Row(pal.red, name, "Через прокси подключиться не удаётся")
+                else -> return Row(pal.accent, name, "Прокси работает, жду Telegram")
+            }
+        }
         return when {
-            !prefs.tgEnabled -> Row(pal.grey, name, "Выключено в настройках")
+            !prefs.tgEnabled && !prefs.mtprotoEnabled -> Row(pal.grey, name, "Выключено в настройках")
+            !prefs.tgEnabled -> Row(pal.grey, name, "Заработает после включения")
             !running || b == null -> Row(pal.grey, name, "Заработает после включения")
             net == Health.Net.WHITELIST -> Row(pal.red, name, "Недоступен, пока действует ограничение")
             net == Health.Net.NO_INTERNET -> Row(pal.grey, name, "Нет интернета")
@@ -330,21 +375,45 @@ class MainActivity : Activity() {
         val whitelist = running && net == Health.Net.WHITELIST
         val warning = if (running) Controller.warning else ""
         val privateDns = NetUtil.privateDnsStrict(this)
-        val battery = prefs.enabled && !pm.isIgnoringBatteryOptimizations(packageName)
+        // Android's own answer decides. On some phones (Xiaomi and others have a switch of
+        // their own for the same thing) the answer stays "no" whatever the user allows there:
+        // the notice can be told to go away.
+        val battery = prefs.enabled && !prefs.batteryNoticeOff && !pm.isIgnoringBatteryOptimizations(packageName)
+        // The system itself says background work is forbidden for this app: that is not a guess.
+        val restricted = prefs.enabled && Build.VERSION.SDK_INT >= 28 &&
+            runCatching { getSystemService(android.app.ActivityManager::class.java)!!.isBackgroundRestricted }.getOrDefault(false)
+        val pb = TgProxy.bridge
+        // Remembered: after a restart of the proxy the count starts from zero again, and Telegram
+        // may simply not be running at the moment.
+        if (pb != null && pb.proxyClients.get() > 0 && !prefs.tgProxyLinked) prefs.tgProxyLinked = true
+        val tgConnect = prefs.enabled && prefs.mtprotoEnabled && TgProxy.isRunning && !prefs.tgProxyLinked
         val notif = prefs.enabled && Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        val key = "$whitelist|$warning|$privateDns|$battery|$notif"
+        val key = "$whitelist|$warning|$privateDns|$battery|$notif|$restricted|$tgConnect"
         if (key == noticeKey) return
         noticeKey = key
         notices.removeAllViews()
 
-        fun notice(color: Int, title: String, text: String, action: String? = null, onClick: (() -> Unit)? = null) {
+        fun notice(
+            color: Int, title: String, text: String, action: String? = null, onClick: (() -> Unit)? = null,
+            second: String? = null, onSecond: (() -> Unit)? = null,
+        ) {
             val card = Ui.card(this, color)
             card.addView(Ui.title(this, title, 17f))
             card.addView(Ui.text(this, text, 14f))
             if (action != null && onClick != null) card.addView(Ui.softButton(this, action, color) { onClick() })
+            if (second != null && onSecond != null) card.addView(Ui.softButton(this, second, pal.grey) { onSecond() })
             notices.addView(card)
         }
+        if (tgConnect) notice(pal.accent, "Подключите Telegram к прокси",
+            "Нажмите кнопку — Telegram предложит добавить прокси; это нужно один раз. После этого Telegram работает и тогда, " +
+                "когда включён другой VPN. Если выключите ZapretDroid, отключите прокси и в Telegram (значок щита вверху списка чатов), " +
+                "иначе Telegram будет его ждать.",
+            "Подключить Telegram", onClick = { TgProxy.openInTelegram(this) })
+        if (restricted) notice(pal.amber, "Работа в фоне запрещена",
+            "В настройках телефона для ZapretDroid включено ограничение фоновой работы: обход и прокси будут останавливаться, " +
+                "когда экран выключен. Снимите ограничение в разделе «Батарея» приложения.",
+            "Открыть настройки приложения", onClick = { openAppSettings() })
         if (whitelist) notice(pal.amber, "Включён «белый список»",
             "Оператор сейчас пропускает только одобренные сайты (Яндекс, VK, Госуслуги и подобные). Это не обычная блокировка: " +
                 "обойти её программой на телефоне нельзя — нужен VPN с сервером, адрес которого оператор пропускает. " +
@@ -353,13 +422,15 @@ class MainActivity : Activity() {
         if (privateDns) notice(pal.amber, "Мешает «Частный DNS»",
             "В настройках Android задан свой DNS-сервер. Если оператор его блокирует, сайты не открываются совсем — даже с обходом. " +
                 "Выберите «Автоматически» или «Выкл»: приложение шифрует DNS само.",
-            "Открыть настройки DNS") { openPrivateDns() }
-        if (battery) notice(pal.accent, "Разрешите работу в фоне",
-            "Иначе Android может остановить обход, когда экран выключен.",
-            "Разрешить") { requestBatteryExemption() }
+            "Открыть настройки DNS", onClick = { openPrivateDns() })
+        if (battery && !restricted) notice(pal.accent, "Разрешите работу в фоне",
+            "Иначе Android может остановить обход, когда экран выключен. Если вы уже разрешили это в настройках телефона " +
+                "(на Xiaomi и некоторых других телефонах у этого разрешения отдельный переключатель), просто скройте подсказку.",
+            "Разрешить", onClick = { requestBatteryExemption() },
+            second = "Уже разрешено, скрыть", onSecond = { prefs.batteryNoticeOff = true; noticeKey = ""; refresh() })
         if (notif) notice(pal.accent, "Разрешите уведомления",
             "В уведомлении видно, работает ли обход, и можно быстро его выключить.",
-            "Разрешить") { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF) }
+            "Разрешить", onClick = { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF) })
     }
 
     // ---- actions ----
@@ -378,6 +449,13 @@ class MainActivity : Activity() {
     private fun startEnable() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        }
+        // Nothing that is switched on needs the VPN interface (only Telegram through the local
+        // proxy): no VPN consent, and another app's VPN is none of our business.
+        if (!Components.needsTunnel(prefs)) {
+            Controller.enable()
+            firstRun()
+            return
         }
         // Ask about the other VPN first: both VpnService.prepare() (when consent was given
         // earlier) and the system consent dialog disconnect the VPN that is currently active.
@@ -443,7 +521,7 @@ class MainActivity : Activity() {
         if (prefs.firstRunDone) return
         prefs.firstRunDone = true
         val pm = getSystemService(PowerManager::class.java)!!
-        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+        if (!prefs.batteryNoticeOff && !pm.isIgnoringBatteryOptimizations(packageName)) {
             AlertDialog.Builder(this)
                 .setTitle("Работа в фоне")
                 .setMessage("Чтобы обход не выключался сам, когда экран погашен, разрешите приложению работать без ограничений батареи.")
@@ -479,6 +557,7 @@ class MainActivity : Activity() {
                 "С телефона это не обойти: поможет Wi-Fi или VPN с сервером, который оператор пропускает."
             else -> {
                 lines += when {
+                    Health.sitesUnmeasured -> "Сайты: обход включён. Из групп сайтов включены только «остальные», а у них нет проверочного адреса — откройте нужный сайт и посмотрите сами."
                     Health.sitesFine -> "Сайты: всё в порядке."
                     Health.sitesOk < 0 -> "Сайты: движок обхода только что запущен заново, проверка ещё идёт. Результат появится на главном экране через несколько секунд."
                     !io.github.evgeniy04.zapretdroid.engine.StrategyTester.lastMeasured ->
@@ -506,6 +585,10 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         }
+    }
+
+    private fun openAppSettings() {
+        runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
     }
 
     private fun openPrivateDns() {
