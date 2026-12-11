@@ -1,10 +1,16 @@
 import java.io.ByteArrayOutputStream
 import java.util.Properties
+import javax.inject.Inject
+import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+/** Runs the NDK compiler. (Project.exec is gone in Gradle 9: the service that replaces it has to be injected.) */
+interface ExecTool { @get:Inject val ops: ExecOperations }
+val execTool: ExecTool = objects.newInstance(ExecTool::class.java)
 
 val ndkVer = "27.2.12479018"
 val appVersionName = "1.5.0"
@@ -216,7 +222,7 @@ val buildByedpi by tasks.registering {
                 }
             }
             val log = ByteArrayOutputStream()
-            val result = project.exec {
+            val result = execTool.ops.exec {
                 commandLine(cmd)
                 standardOutput = log
                 errorOutput = log
