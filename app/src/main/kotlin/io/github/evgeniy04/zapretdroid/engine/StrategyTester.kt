@@ -13,6 +13,7 @@ import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategies
 import io.github.evgeniy04.zapretdroid.core.dpi.Strategy
 import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
+import io.github.evgeniy04.zapretdroid.core.dpi.TesterRules
 import io.github.evgeniy04.zapretdroid.core.net.DohServer
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -37,7 +38,9 @@ object StrategyTester {
         val tried: Set<String> = emptySet(),
         /** Page kinds whose page began to load and was cut off (see [Probe.Result.cut]). */
         val cut: Set<String> = emptySet(),
-    )
+    ) {
+        fun seen() = TesterRules.Seen(id, ok, tried, ms)
+    }
     data class Report(val baseline: Item, val items: List<Item>, val chain: List<String>)
 
     // Two at a time: every strategy opens a connection to each kind of site, and a burst of
@@ -131,9 +134,7 @@ object StrategyTester {
             // the strategy in use may be what breaks a site here, and one that breaks nothing
             // is found at once.
             val need = kindsAll.filter { it.id in baseline.tried && it.id !in baseline.ok }
-            val usual = io.github.evgeniy04.zapretdroid.Components.quickKinds(prefs).ifEmpty { kindsAll.take(3) }
-            val quickKinds = if (need.isEmpty()) usual
-                else (usual.filter { it in need } + need.filter { it !in usual }).take(3)
+            val quickKinds = TesterRules.quickKinds(kindsAll, io.github.evgeniy04.zapretdroid.Components.quickKinds(prefs), need)
             val restKinds = kindsAll.filter { it !in quickKinds }
 
             // Step 1. The strategies in use go first: if they still work, the search ends at once.
@@ -164,14 +165,8 @@ object StrategyTester {
             // Step 2. Two of them against the other kinds of sites, one after another: the best
             // one, and the one that adds most to it (not simply the second best - that one often
             // opens the very same sites). What a strategy opened in step 1 stays on its account.
-            val ranked = quick.filter { it.ok.isNotEmpty() }
-                .sortedWith(compareByDescending<Item> { it.ok.size }.thenBy { if (it.id in current) 0 else 1 }.thenBy { it.ms })
-            val c1 = ranked.firstOrNull()
-            val c2 = if (c1 == null) null else ranked.filter { it !== c1 }.maxWithOrNull(
-                compareBy<Item> { (it.ok - c1.ok).size }.thenBy { it.ok.size }
-                    .thenBy { if (it.id in current) 1 else 0 }.thenByDescending { it.ms }
-            )
-            val candidates = listOfNotNull(c1, c2)
+            // (The decisions themselves are in TesterRules, in the core, where they are tested.)
+            val candidates = TesterRules.bestTwo(quick.map { it.seen() }, current).map { id -> quick.first { it.id == id } }
             val items = ArrayList<Item>()
             candidates.forEachIndexed { i, c ->
                 progress("Подбираю способ обхода: проверяю лучшие, ${i + 1} из ${candidates.size}…")
@@ -189,15 +184,13 @@ object StrategyTester {
             // A strategy of the chain in use that did not get into step 2 is counted by what it
             // opened in step 1.
             var byId = quick.associateBy { it.id } + items.associateBy { it.id }
-            fun cover(ids: List<String>) = ids.flatMap { byId[it]?.ok ?: emptySet() }.toSet().size
-            fun first(ids: List<String>) = ids.firstOrNull()?.let { byId[it]?.ok?.size } ?: 0
-            var keep = prefs.strategyMode == "auto" && chain.isNotEmpty() && current.isNotEmpty() &&
-                (cover(chain) < cover(current) || (cover(chain) == cover(current) && first(chain) <= first(current)))
+            fun okOf(id: String) = byId[id]?.ok ?: emptySet()
+            fun cover(ids: List<String>) = ids.flatMap { okOf(it) }.toSet().size
             // A chain led by the strategy that an earlier search found to get a whole page
             // through gives way only to one that opens more kinds of sites - not to an equal one
             // in another order (which would start with a strategy that cuts the page again).
-            if (!keep && pages.isNotEmpty() && prefs.strategyMode == "auto" && chain.isNotEmpty() &&
-                current.firstOrNull() == prefs.pageStrategyFor(netKey) && cover(chain) <= cover(current)) keep = true
+            var keep = prefs.strategyMode == "auto" &&
+                TesterRules.keepCurrent(chain, current, ::okOf, if (pages.isNotEmpty()) prefs.pageStrategyFor(netKey) else null)
             // Kept means untouched: nothing is written, the engine is not restarted.
             if (keep) chain = current
 
@@ -223,10 +216,8 @@ object StrategyTester {
                     byId = byId + (id to full)
                     return full
                 }
-                fun okOf(id: String) = byId[id]?.ok ?: emptySet()
                 chain.forEach { complete(it) }
                 val old = chain
-                val oldCover = old.flatMap { okOf(it) }.toSet()
                 // "да" = loads, "обрыв" = cut off twice, absent = could not be told; [servedBy] =
                 // the strategy of the old chain a page was measured with. The first strategy is
                 // asked for every page (it is what the engine applies first, whatever one try of
@@ -236,9 +227,7 @@ object StrategyTester {
                 val servedBy = HashMap<String, String>()
                 for ((n, id) in old.withIndex()) {
                     val s = Strategies.byId(id) ?: continue
-                    val ask = pages.filter { p ->
-                        p.id !in state && (n == 0 || (TestSites.parentOf(p).id !in okOf(old[0]) && TestSites.parentOf(p).id in okOf(id)))
-                    }
+                    val ask = TesterRules.pagesToAsk(n, old, pages, state.keys, ::okOf)
                     if (ask.isEmpty()) continue
                     val r = pageTry(ctx, files, s, ask, names, confirm = true)
                     for (p in ask) {
@@ -247,24 +236,16 @@ object StrategyTester {
                     }
                     pageNotes += "$id: " + ask.joinToString(" ") { it.id + "=" + (state[it.id] ?: "неясно") }
                 }
-                // Who would serve page [p] in chain [ids]: the strategy it was measured with if
-                // that one is still ahead of every other that opens its names, else the first
-                // one that opens them.
-                fun server(ids: List<String>, p: TestSites.Kind): String? {
-                    val byNames = ids.firstOrNull { TestSites.parentOf(p).id in okOf(it) }
-                    val seen = servedBy[p.id]
-                    return if (seen != null && seen in ids && (byNames == null || ids.indexOf(seen) <= ids.indexOf(byNames))) seen else byNames
-                }
                 val stuck = pages.filter { state[it.id] == "обрыв" }
                 if (stuck.isNotEmpty()) {
                     val from = prefs.pageTryIndexFor(netKey)
-                    val listed = PAGE_FIRST.indices.map { PAGE_FIRST[(from + it) % PAGE_FIRST.size] }
+                    val listed = TesterRules.rotated(PAGE_FIRST, from)
                     // The strategies of the chain that do not serve a stuck page go first: one of
                     // them may be the one that was found to load it last time.
                     val servers = stuck.mapNotNull { servedBy[it.id] }.toSet()
-                    val remembered = prefs.pageStrategyFor(netKey)
-                    val ahead = (listOf(remembered) + old).filter { it.isNotEmpty() && it !in servers }.distinct()
-                    val order = ahead + listed.filter { it !in ahead && it !in servers }
+                    val plan = TesterRules.pageOrder(prefs.pageStrategyFor(netKey), old, servers, listed)
+                    val ahead = plan.ahead
+                    val order = plan.order
                     var usedListed = 0
                     var tries = 0
                     for (id in order) {
@@ -273,34 +254,31 @@ object StrategyTester {
                         val s = Strategies.byId(id) ?: continue
                         // Not one already known to fail on a kind that no strategy of the chain
                         // could open in its place: it cannot keep what the chain opens.
-                        val known = byId[id]
-                        val lost = if (known == null) emptySet() else oldCover.filter { it in known.tried && it !in known.ok }.toSet()
-                        if (lost.isNotEmpty() && old.none { it != id && okOf(it).containsAll(lost) }) continue
                         // Nor one known not to open the names of the site whose page is stuck.
                         // (One try of the names is not held against a strategy of the chain itself.)
-                        if (id !in ahead && known != null && stuck.all { p -> TestSites.parentOf(p).id.let { it in known.tried && it !in known.ok } }) continue
+                        if (!TesterRules.worthTrying(id, byId[id]?.seen(), id in ahead, old, ::okOf, stuck.map { TestSites.parentOf(it).id })) continue
                         tries++
                         progress("Подбираю способ обхода: ищу способ, с которым страница грузится целиком, $tries из $PAGE_TRIES…")
                         // Asked for every page at once (they are different names): what it does
                         // to the pages that are not stuck is part of the answer.
                         val r = pageTry(ctx, files, s, pages, names, confirm = false)
-                        if (stuck.none { it.id in r.ok }) { pageNotes += "$id: " + if (stuck.any { it.id in r.cut }) "обрыв" else "нет"; continue }
-                        if (pages.any { it !in stuck && it.id in r.cut }) { pageNotes += "$id: одну страницу проходит, другую обрывает"; continue }
-                        // It gets a page through. What else does it open?
-                        val full = complete(id)
-                        if (full == null) continue
-                        // First place for it, and behind it the strategy of the old chain that adds most.
-                        val second = old.filter { it != id }.maxByOrNull { (okOf(it) - full.ok).size }
-                        val next = listOfNotNull(id, second)
-                        if (!next.flatMap { okOf(it) }.toSet().containsAll(oldCover)) {
-                            pageNotes += "$id: страницу проходит, но с ним открылось бы меньше сайтов"
-                            continue
+                        when (TesterRules.pageAnswer(pages.map { it.id }, stuck.map { it.id }, r.ok, r.cut)) {
+                            TesterRules.PageAnswer.CUT -> { pageNotes += "$id: обрыв"; continue }
+                            TesterRules.PageAnswer.NOTHING -> { pageNotes += "$id: нет"; continue }
+                            TesterRules.PageAnswer.CUTS_ANOTHER -> { pageNotes += "$id: одну страницу проходит, другую обрывает"; continue }
+                            TesterRules.PageAnswer.PASSES -> {}
                         }
-                        // A page that loads now stays with its strategy, or goes to this one - and
-                        // then this one must have been seen to load it just now.
-                        val loading = pages.filter { state[it.id] == "да" }
-                        if (loading.any { p -> server(next, p).let { it != servedBy[p.id] && !(it == id && p.id in r.ok) } }) {
-                            pageNotes += "$id: страницу проходит, но другая страница перешла бы к способу, с которым она не проверена"
+                        // It gets a page through. What else does it open?
+                        if (complete(id) == null) continue
+                        // First place for it, and behind it the strategy of the old chain that
+                        // adds most - if nothing the old chain opens is lost, and a page that
+                        // loads now stays with its strategy or goes to this one, which then must
+                        // have been seen to load it just now.
+                        val swap = TesterRules.swap(id, old, ::okOf, pages.filter { state[it.id] == "да" }, servedBy, r.ok)
+                        val next = swap.chain
+                        if (next == null) {
+                            pageNotes += "$id: " + if (swap.refusal == TesterRules.Refusal.FEWER_SITES) "страницу проходит, но с ним открылось бы меньше сайтов"
+                                else "страницу проходит, но другая страница перешла бы к способу, с которым она не проверена"
                             continue
                         }
                         // The result belongs to the network it was measured on.

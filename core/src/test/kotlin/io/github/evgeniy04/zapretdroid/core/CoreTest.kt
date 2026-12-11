@@ -8,6 +8,7 @@ import io.github.evgeniy04.zapretdroid.core.dpi.PageLook
 import io.github.evgeniy04.zapretdroid.core.dpi.Probe
 import io.github.evgeniy04.zapretdroid.core.dpi.RawTls
 import io.github.evgeniy04.zapretdroid.core.dpi.TestSites
+import io.github.evgeniy04.zapretdroid.core.dpi.TesterRules
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_ALL
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_LIST
 import io.github.evgeniy04.zapretdroid.core.dpi.SCOPE_SMART
@@ -490,6 +491,111 @@ class CoreTest {
             System.arraycopy(p, 0, b, off, p.size)
             return p.size
         }
+    }
+
+    @Test fun testerRules() {
+        val R = TesterRules
+        val yt = TestSites.YOUTUBE_PAGE; val dc = TestSites.DISCORD_PAGE
+        fun seen(id: String, ok: String, tried: String = "youtube ytimg discord x", ms: Long = 100) =
+            TesterRules.Seen(id, ok.split(' ').filter { it.isNotEmpty() }.toSet(), tried.split(' ').toSet(), ms)
+        fun table(vararg s: TesterRules.Seen): (String) -> Set<String> = { id -> s.firstOrNull { it.id == id }?.ok ?: emptySet() }
+
+        // step 1: what needs a bypass, the usual kinds first, three at most
+        assertEquals(listOf("a", "b", "c"), R.quickKinds(listOf("a", "b", "c", "d"), emptyList(), emptyList()))
+        assertEquals(listOf("u1", "u2"), R.quickKinds(listOf("a", "u1", "u2"), listOf("u1", "u2"), emptyList()))
+        assertEquals(listOf("u2", "a", "b"), R.quickKinds(listOf("a", "b", "c", "u1", "u2"), listOf("u1", "u2"), listOf("a", "b", "u2", "c")))
+
+        // step 2: the best one, then the one that adds most to it - not the second best
+        assertEquals(
+            listOf("A", "C"),
+            R.bestTwo(listOf(seen("A", "youtube ytimg"), seen("B", "youtube ytimg", ms = 150), seen("C", "discord", ms = 900), seen("D", "")), emptyList()),
+        )
+        // ... among equals the one in use is the best one, and a quicker one beats a slower one
+        assertEquals(listOf("B", "A"), R.bestTwo(listOf(seen("A", "youtube"), seen("B", "youtube", ms = 500)), listOf("B")))
+        assertEquals(listOf("A"), R.bestTwo(listOf(seen("A", "youtube"), seen("D", "")), emptyList()))
+        assertTrue(R.bestTwo(listOf(seen("D", "")), emptyList()).isEmpty())
+
+        // the chain in use is kept unless the new one did better in this very test
+        val a = seen("A", "youtube ytimg"); val b = seen("B", "discord"); val c = seen("C", "youtube ytimg discord")
+        val ok = table(a, b, c)
+        assertTrue(R.keepCurrent(listOf("B", "A"), listOf("A", "B"), ok, null))      // same cover, weaker first
+        assertTrue(R.keepCurrent(listOf("A"), listOf("A", "B"), ok, null))           // opens less
+        assertTrue(!R.keepCurrent(listOf("C"), listOf("A", "B"), ok, null))          // same cover, stronger first
+        assertTrue(!R.keepCurrent(listOf("A", "B"), listOf("A"), ok, null))          // opens more
+        assertTrue(!R.keepCurrent(listOf("A"), emptyList(), ok, null))               // nothing in use
+        assertTrue(!R.keepCurrent(emptyList(), listOf("A"), ok, null))               // nothing found: nothing to compare
+        // a chain led by the remembered page strategy gives way only to one that opens more
+        assertTrue(R.keepCurrent(listOf("C"), listOf("B", "A"), ok, "B"))
+        assertTrue(!R.keepCurrent(listOf("C"), listOf("B", "A"), ok, "A"))
+        assertTrue(!R.keepCurrent(listOf("C"), listOf("B"), ok, "B"))
+
+        // step 3: the leader is asked for every page; the second one only for a page still
+        // unknown whose names the leader does not open and it does
+        val pages = listOf(yt, dc)
+        assertEquals(pages, R.pagesToAsk(0, listOf("A", "B"), pages, emptySet(), ok))
+        assertEquals(listOf(dc), R.pagesToAsk(1, listOf("A", "B"), pages, setOf("youtube-page"), ok))
+        assertTrue(R.pagesToAsk(1, listOf("A", "B"), pages, setOf("youtube-page", "discord-page"), ok).isEmpty())
+        assertTrue(R.pagesToAsk(1, listOf("C", "B"), pages, emptySet(), ok).isEmpty())   // the leader opens discord itself
+
+        // who serves a page: the strategy it was measured with while it is ahead, else the first that opens the names
+        assertEquals("A", R.server(listOf("A", "C"), "youtube", "A", ok))
+        assertEquals("C", R.server(listOf("C", "A"), "youtube", "A", ok))
+        assertEquals("B", R.server(listOf("A", "B"), "discord", null, ok))
+        assertEquals("A", R.server(listOf("A", "B"), "discord", "A", ok))   // measured with A although one try of its names failed
+        assertEquals(null, R.server(listOf("A"), "discord", "B", ok))
+
+        // the order of candidates: remembered and the rest of the chain first, never the one that serves the stuck page
+        assertEquals(listOf("c", "d", "a", "b"), R.rotated(listOf("a", "b", "c", "d"), 2))
+        R.pageOrder("P", listOf("A", "B"), setOf("A"), listOf("x", "P", "A", "y")).let {
+            assertEquals(listOf("P", "B"), it.ahead)
+            assertEquals(listOf("P", "B", "x", "y"), it.order)
+        }
+        R.pageOrder("", listOf("A"), setOf("A"), listOf("x")).let { assertTrue(it.ahead.isEmpty()); assertEquals(listOf("x"), it.order) }
+
+        // a candidate known to lose a kind nobody else in the chain opens is not worth a request
+        val loses = seen("L", "youtube")                       // tried ytimg, did not open it
+        assertTrue(!R.worthTrying("L", loses, false, listOf("A", "B"), table(a, b, loses), listOf("youtube")))
+        // ... unless another strategy of the chain opens that kind in its place
+        val a2 = seen("A2", "ytimg")
+        assertTrue(R.worthTrying("L", loses, false, listOf("A", "A2"), table(a, a2, loses), listOf("youtube")))
+        // one known not to open the names of the stuck site: no, unless it is one of those tried first
+        val deaf = seen("N", "ytimg discord", tried = "youtube ytimg discord")
+        assertTrue(!R.worthTrying("N", deaf, false, listOf("A2", "B"), table(a2, b, deaf), listOf("youtube")))
+        assertTrue(R.worthTrying("N", deaf, true, listOf("A2", "B"), table(a2, b, deaf), listOf("youtube")))
+        assertTrue(R.worthTrying("new", null, false, listOf("A", "B"), ok, listOf("youtube")))
+
+        // what one request with a candidate says
+        val ids = listOf("youtube-page", "discord-page"); val stuck = listOf("youtube-page")
+        assertEquals(TesterRules.PageAnswer.PASSES, R.pageAnswer(ids, stuck, setOf("youtube-page"), emptySet()))
+        assertEquals(TesterRules.PageAnswer.CUTS_ANOTHER, R.pageAnswer(ids, stuck, setOf("youtube-page"), setOf("discord-page")))
+        assertEquals(TesterRules.PageAnswer.CUT, R.pageAnswer(ids, stuck, setOf("discord-page"), setOf("youtube-page")))
+        assertEquals(TesterRules.PageAnswer.NOTHING, R.pageAnswer(ids, stuck, emptySet(), emptySet()))
+        assertEquals(TesterRules.PageAnswer.PASSES, R.pageAnswer(ids, ids, setOf("discord-page"), setOf("youtube-page")))   // one of two stuck pages is progress
+
+        // the swap. Old chain [A, B]: A opens youtube + ytimg and cuts the youtube page, B opens discord.
+        val served = mapOf("youtube-page" to "A", "discord-page" to "B")
+        // P opens youtube only: [P, B] would lose ytimg, [P, A] would lose discord - refused (found by the second review)
+        val p1 = seen("P", "youtube")
+        R.swap("P", listOf("A", "B"), table(a, b, p1), listOf(dc), served, setOf("youtube-page")).let {
+            assertEquals(null, it.chain); assertEquals(TesterRules.Refusal.FEWER_SITES, it.refusal)
+        }
+        // P opens youtube + ytimg: [P, B] keeps everything, the discord page stays with B
+        val p2 = seen("P", "youtube ytimg")
+        assertEquals(listOf("P", "B"), R.swap("P", listOf("A", "B"), table(a, b, p2), listOf(dc), served, setOf("youtube-page")).chain)
+        // P opens discord too: the discord page, which loads with B, would go to P - only if P was seen to load it
+        val p3 = seen("P", "youtube ytimg discord")
+        R.swap("P", listOf("A", "B"), table(a, b, p3), listOf(dc), served, setOf("youtube-page")).let {
+            assertEquals(null, it.chain); assertEquals(TesterRules.Refusal.PAGE_UNVERIFIED, it.refusal)
+        }
+        assertEquals(2, R.swap("P", listOf("A", "B"), table(a, b, p3), listOf(dc), served, setOf("youtube-page", "discord-page")).chain?.size)
+        // the other member of the chain takes the lead: B opens everything, the order is turned round
+        val b2 = seen("B", "youtube ytimg discord")
+        assertEquals(listOf("B", "A"), R.swap("B", listOf("A", "B"), table(a, b2), listOf(dc), served, setOf("youtube-page")).chain)
+        // a chain of one: the candidate leads and the old strategy stays behind it, so nothing can be lost
+        assertEquals(listOf("P", "A"), R.swap("P", listOf("A"), table(a, p2), emptyList(), mapOf("youtube-page" to "A"), setOf("youtube-page")).chain)
+        assertEquals(listOf("P", "C"), R.swap("P", listOf("C"), table(c, p2), emptyList(), mapOf("youtube-page" to "C"), setOf("youtube-page")).chain)
+        // ... but the discord page that loads with C must not end up with P unseen: P does not open discord, so it stays with C
+        assertEquals(listOf("P", "C"), R.swap("P", listOf("C"), table(c, p2), listOf(dc), mapOf("youtube-page" to "C", "discord-page" to "C"), setOf("youtube-page")).chain)
     }
 
     @Test fun pageLooks() {
